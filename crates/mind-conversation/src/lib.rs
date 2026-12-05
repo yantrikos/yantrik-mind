@@ -2248,28 +2248,56 @@ pub(crate) fn changed_something(tool: &str, args: &serde_json::Value) -> bool {
 /// E.CLAIM2 (561: "FINISHED … wrote the save/load code into beatgrid.js and ran the page check",
 /// after nothing but reads): does the reply say something was written, run or changed?
 pub(crate) fn claims_a_change(text: &str) -> bool {
-    const CLAIMS: [&str; 22] = [
-        "i wrote", "i've written", "wrote the", "written to", "i saved", "i've saved", "saved it", "i added",
-        "i've added", "i created", "i've created", "i updated", "i've updated", "i edited", "i changed", "i've changed",
-        "i ran ", "ran the", "i've run", "i fixed", "i've fixed", "wrote it",
+    claims_a_change_about(text, "")
+}
+
+/// `claims_a_change`, knowing what the person asked for: a passive claim ("... has been moved") counts
+/// when what it says was moved is the kind of thing a note-taker writes (a note, file, reminder, draft,
+/// event, list ...) or something this turn's `request` names. "Your dentist appointment has been moved
+/// to Tuesday" is a read answer unless the person asked for that appointment to be moved.
+pub(crate) fn claims_a_change_about(text: &str, request: &str) -> bool {
+    // First-person claims. The old third-person phrases ("wrote the", "ran the") are claims only
+    // when they open a clause with no subject: "Ravi wrote the agenda" is a read answer.
+    const CLAIMS: [&str; 17] = [
+        "i wrote", "i've written", "i saved", "i've saved", "i added", "i've added", "i created", "i've created",
+        "i updated", "i've updated", "i edited", "i changed", "i've changed", "i ran ", "i've run", "i fixed", "i've fixed",
     ];
+    const BARE_CLAIMS: [&str; 5] = ["wrote the", "ran the", "written to", "saved it", "wrote it"];
     // #59 (a note "made" over one read of the calendar): the other verbs a write is reported with.
     // The "i" must start a word ("Ravi sent you the report" is a read answer, not "i sent ").
     const WRITE_VERBS: [&str; 12] =
         ["made", "sent", "moved", "deleted", "removed", "renamed", "scheduled", "booked", "put", "set", "copied", "appended"];
     const DONE_PARTICIPLES: [&str; 10] = ["made", "saved", "created", "added", "sent", "moved", "deleted", "removed", "updated", "written"];
-    // What a participle claim may be about: the thing the person asked the Mind to change, said as
-    // "it" / "the note" / "the file" / "your ...". "The release has been moved to Tuesday" reports the
-    // world, and is left to the completion check.
-    const SUBJECTS: [&str; 6] = ["it", "the note", "the file", "the reminder", "the event", "the draft"];
+    // What a passive claim may be about.
+    const KINDS: [&str; 9] = ["note", "notes", "file", "reminder", "draft", "event", "list", "document", "summary"];
+    const SKIP: [&str; 14] = ["this", "that", "what", "what's", "with", "from", "have", "about", "please", "could", "would", "there", "their", "them"];
+    let asked: Vec<String> = request
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 4 && !SKIP.contains(w))
+        .map(str::to_string)
+        .collect();
     // E.CLAIM4 (520, turn 1118: a 2500-word haiku guide said "Bashō wrote the ...", was sent back
     // as a claimed change, and ended saved to ~/haiku-guide.md over "do not use any tools"): a reply
     // says what it did at its start or its end; the content it delivers in between is not a claim.
     let t = claim_edges(text).to_lowercase().replace('\u{2019}', "'").replace("i have ", "i've ");
     let at_word_start = |needle: &str| t.match_indices(needle).any(|(i, _)| t[..i].chars().next_back().is_none_or(|c| !c.is_alphanumeric()));
+    let at_clause_start = |needle: &str| {
+        t.match_indices(needle).any(|(i, _)| {
+            let before = &t[..i];
+            before.trim().is_empty()
+                || before.ends_with('\n')
+                || (before.ends_with(char::is_whitespace) && before.trim_end().ends_with(['.', '!', '?', ':', ';', '\u{2014}', '\u{2013}', ',']))
+        })
+    };
     let subject_ok = |before: &str| {
         let seg = before.rsplit(['.', '!', '?', '\n', ',', ':', ';', '\u{2014}', '\u{2013}']).next().unwrap_or("").trim();
-        SUBJECTS.contains(&seg) || seg.starts_with("your ")
+        let words: Vec<&str> = seg.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect();
+        let opens = matches!(words.first(), Some(&("the" | "your" | "a" | "my" | "this" | "that")));
+        seg == "it"
+            || (opens
+                && words.len() <= 7
+                && words.iter().skip(1).any(|w| KINDS.contains(w) || asked.iter().any(|r| r == w || r.trim_end_matches('s') == w.trim_end_matches('s'))))
     };
     let verb_claim = WRITE_VERBS
         .iter()
@@ -2278,7 +2306,7 @@ pub(crate) fn claims_a_change(text: &str) -> bool {
             .iter()
             .any(|aux| DONE_PARTICIPLES.iter().any(|v| t.match_indices(&format!(" {aux} {v}")).any(|(i, _)| subject_ok(&t[..i]))));
     // "FINISHED" as a completion token, in capitals: "your research finished" is not a claim.
-    CLAIMS.iter().any(|c| at_word_start(c)) || verb_claim || text.contains("FINISHED")
+    CLAIMS.iter().any(|c| at_word_start(c)) || BARE_CLAIMS.iter().any(|c| at_clause_start(c)) || verb_claim || text.contains("FINISHED")
 }
 
 /// E.CLAIM4: a reply's first and last 300 characters -- the whole of a short one.
@@ -5144,12 +5172,19 @@ fn unattempted_side_effect(
             .unwrap_or(clause);
         let first = clause.split_whitespace().next().unwrap_or("");
         // #59: these words are nouns and idioms as often as verbs ("Schedule for today?", "Book
-        // recommendations for me", "Move on to the weather", "make sure ..."). As a request each needs
-        // an object after it -- an article or a pronoun -- and is not a question.
-        const NEEDS_OBJECT: [&str; 5] = ["make", "move", "rename", "schedule", "book"];
-        const DETERMINERS: [&str; 14] = ["a", "an", "the", "my", "me", "our", "this", "that", "these", "those", "your", "his", "her", "their"];
-        let noun_use = NEEDS_OBJECT.contains(&first)
-            && (clause.ends_with('?') || !clause.split_whitespace().nth(1).is_some_and(|w| DETERMINERS.contains(&w)));
+        // recommendations for me", "Move on to the weather", "make sure ..."). They are not a request
+        // when asked as a question, with nothing after them, or with a preposition or a noun-use word next.
+        const AMBIGUOUS: [&str; 5] = ["make", "move", "rename", "schedule", "book"];
+        const NOT_AN_OBJECT: [&str; 22] = [
+            "for", "on", "of", "in", "at", "up", "out", "off", "over", "sure", "sense", "do", "time", "recommendations",
+            "recommendation", "reviews", "review", "tips", "ideas", "list", "lists", "it"
+        ];
+        let second = clause.split_whitespace().nth(1);
+        // "move it ..." / "rename it ..." take it as their object; "make it ..." is an idiom.
+        let noun_use = AMBIGUOUS.contains(&first)
+            && (clause.ends_with('?')
+                || second.is_none()
+                || second.is_some_and(|w| NOT_AN_OBJECT.contains(&w) && !(w == "it" && first != "make")));
         if CHANGING.contains(&first) && !noun_use {
             let words: Vec<&str> = clause.split_whitespace().take(9).collect();
             return Some(words.join(" "));
@@ -8547,7 +8582,7 @@ impl ConversationEngine {
         }
         if !changed && !a.contains(CHANGE_CORRECTION) {
             let said = completion::sentences(a);
-            let flagged_write = v.unsupported.iter().filter_map(|n| said.get((*n as usize).checked_sub(1)?)).any(|s| claims_a_change(s));
+            let flagged_write = v.unsupported.iter().filter_map(|n| said.get((*n as usize).checked_sub(1)?)).any(|s| claims_a_change_about(s, user_text));
             if flagged_write {
                 if !*claim_nudged {
                     *claim_nudged = true;
@@ -15133,7 +15168,7 @@ The answer travels inside a JSON string, so newlines and quotes must be         
                     continue;
                 }
                 // E.CLAIM2: and the same claim check.
-                if steer && !changed_this_turn && claims_a_change(&a) {
+                if steer && !changed_this_turn && claims_a_change_about(&a, user_text) {
                     if !claim_nudged {
                         claim_nudged = true;
                         eprintln!("[agent] step {step}: the reply claims a change and nothing changed this turn \u{2014} sent back once");
@@ -15341,7 +15376,7 @@ The answer travels inside a JSON string, so newlines and quotes must be         
                     continue;
                 }
                 // E.CLAIM2 (561: "FINISHED … wrote the code … ran the page check" over reads only).
-                if steer && !changed_this_turn && claims_a_change(&a) {
+                if steer && !changed_this_turn && claims_a_change_about(&a, user_text) {
                     if !claim_nudged {
                         claim_nudged = true;
                         eprintln!("[agent] step {step}: the reply claims a change and nothing changed this turn \u{2014} sent back once");
@@ -16436,7 +16471,7 @@ The answer travels inside a JSON string, so newlines and quotes must be         
         desktop::apply_failed_commands(&mut ans, &failed_cmds);
         // E.CLAIM2: compose cannot be sent back; a claimed change over a turn that changed nothing
         // is corrected in the reply itself.
-        if steer && !changed_this_turn && claims_a_change(&ans) {
+        if steer && !changed_this_turn && claims_a_change_about(&ans, user_text) {
             eprintln!("[agent] compose claims a change and nothing changed this turn \u{2014} corrected");
             ans = format!("{ans}\n\n{CHANGE_CORRECTION}");
         }

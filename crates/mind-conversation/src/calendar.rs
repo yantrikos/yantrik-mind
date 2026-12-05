@@ -342,12 +342,15 @@ Only the reminders I keep are below."
             }
         }
         // People's key dates on the days of the range, past days included (#60). A date has a day, not
-        // a time: it sits at local noon, so the range's own edges never cut it.
+        // a time: it sits at local noon, and the range's edges keep their time of day.
         let day_of = |ms: i64| chrono::DateTime::from_timestamp_millis(ms).map(|t| t.with_timezone(today.offset()).date_naive());
         if let (Some(from_day), Some(to_day)) = (day_of(floor), day_of(horizon)) {
             for (name, label, date, mmdd) in self.people_dates_between(from_day, to_day).await {
                 let noon = date.and_hms_opt(12, 0, 0).and_then(|t| t.and_local_timezone(*today.offset()).single()).map_or(now, |t| t.timestamp_millis());
-                out.push((noon, format!("{mmdd}: {name}'s {label}"), None));
+                // The range's own edges still cut: a day that ends past the horizon's time is not in it.
+                if noon >= floor && noon <= horizon {
+                    out.push((noon, format!("{mmdd}: {name}'s {label}"), None));
+                }
             }
         }
         let (reminders, _) = self.split_tasks().await;

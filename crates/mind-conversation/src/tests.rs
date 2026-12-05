@@ -18945,18 +18945,31 @@ mod desktop_consent_and_stall_wiring {
             "Ravi sent you the report on Monday.", "Ali moved the meeting to 3.", "Priti set it for Friday.", "Your wifi set up is done by IT.",
             "The release has been moved to Tuesday.", "The invite has been sent by Sam.", "Meetings are now booked on Thursdays.",
             "Here is the week. Ravi sent the agenda; the standup has been moved to 10.",
+            "Ravi wrote the agenda.", "Sam ran the standup.", "Your dentist appointment has been moved to Tuesday.",
+            "Your 3pm is now cancelled.", "Your 3pm has been moved to 4.",
         ] {
             assert!(!crate::claims_a_change(said), "a read answer read as a claim: {said}");
         }
         // The Mind's own work, said of "it", "the note", "the file" or "your ...".
-        for said in ["Done: it has been saved.", "The note has been created.", "The file is now written.", "Your reminder is now saved.", "Ravi asked. I sent it."] {
+        for said in [
+            "Done: it has been saved.", "The note has been created.", "The file is now written.", "Your reminder is now saved.",
+            "Ravi asked. I sent it.", "The new note has been saved.", "The note 'Week summary' has been created.",
+            "Your list is now saved.", "Wrote the summary to ~/week.md.", "Ran the page check.",
+        ] {
             assert!(crate::claims_a_change(said), "{said}");
         }
+        // What this turn's request names is the thing it may claim to have changed.
+        assert!(crate::claims_a_change_about("Your dentist appointment has been moved to Tuesday.", "Move my dentist appointment to Tuesday"));
+        assert!(!crate::claims_a_change_about("Your dentist appointment has been moved to Tuesday.", "What is on this week?"));
         // A request that opens with a verb word used as a noun or an idiom is not a write request.
-        for asked in ["Schedule for today?", "Book recommendations for me", "Move on to the weather", "Make sure the calendar is right", "Schedule for the week?"] {
+        for asked in ["Schedule for today?", "Book recommendations for me", "Move on to the weather", "Make sure the calendar is right", "Schedule for the week?", "Book", "Make it so"] {
             assert!(crate::unattempted_side_effect(asked, &looked).is_none(), "{asked}");
         }
-        for asked in ["Book the dentist for Tuesday", "Schedule a call with Sam", "Move my 3pm to 4", "Rename the note to plan"] {
+        for asked in [
+            "Book the dentist for Tuesday", "Schedule a call with Sam", "Move my 3pm to 4", "Rename the note to plan", "Move it to Friday",
+            "Schedule lunch with Sam", "Book Sam for Tuesday", "Book flights to Pune", "Make notes from this week",
+            "Make dinner reservations", "Rename it to plan",
+        ] {
             assert!(crate::unattempted_side_effect(asked, &looked).is_some(), "{asked}");
         }
         // The request itself: one read of the calendar is not the whole of "make a note ...".

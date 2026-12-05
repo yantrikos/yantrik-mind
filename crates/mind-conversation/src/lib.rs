@@ -2253,23 +2253,32 @@ pub(crate) fn claims_a_change(text: &str) -> bool {
         "i've added", "i created", "i've created", "i updated", "i've updated", "i edited", "i changed", "i've changed",
         "i ran ", "ran the", "i've run", "i fixed", "i've fixed", "wrote it",
     ];
-    // #59 (a note "made" over one read of the calendar): the other verbs a write is reported with,
-    // in the first person ("i have made" is read as "i've made"), or as what became of the thing.
+    // #59 (a note "made" over one read of the calendar): the other verbs a write is reported with.
+    // The "i" must start a word ("Ravi sent you the report" is a read answer, not "i sent ").
     const WRITE_VERBS: [&str; 12] =
         ["made", "sent", "moved", "deleted", "removed", "renamed", "scheduled", "booked", "put", "set", "copied", "appended"];
     const DONE_PARTICIPLES: [&str; 10] = ["made", "saved", "created", "added", "sent", "moved", "deleted", "removed", "updated", "written"];
+    // What a participle claim may be about: the thing the person asked the Mind to change, said as
+    // "it" / "the note" / "the file" / "your ...". "The release has been moved to Tuesday" reports the
+    // world, and is left to the completion check.
+    const SUBJECTS: [&str; 6] = ["it", "the note", "the file", "the reminder", "the event", "the draft"];
     // E.CLAIM4 (520, turn 1118: a 2500-word haiku guide said "Bashō wrote the ...", was sent back
     // as a claimed change, and ended saved to ~/haiku-guide.md over "do not use any tools"): a reply
     // says what it did at its start or its end; the content it delivers in between is not a claim.
     let t = claim_edges(text).to_lowercase().replace('\u{2019}', "'").replace("i have ", "i've ");
+    let at_word_start = |needle: &str| t.match_indices(needle).any(|(i, _)| t[..i].chars().next_back().is_none_or(|c| !c.is_alphanumeric()));
+    let subject_ok = |before: &str| {
+        let seg = before.rsplit(['.', '!', '?', '\n', ',', ':', ';', '\u{2014}', '\u{2013}']).next().unwrap_or("").trim();
+        SUBJECTS.contains(&seg) || seg.starts_with("your ")
+    };
     let verb_claim = WRITE_VERBS
         .iter()
-        .any(|v| t.contains(&format!("i {v} ")) || t.contains(&format!("i've {v} ")) || t.contains(&format!("i just {v} ")))
+        .any(|v| at_word_start(&format!("i {v} ")) || at_word_start(&format!("i've {v} ")) || at_word_start(&format!("i just {v} ")))
         || ["has been", "have been", "is now", "are now"]
             .iter()
-            .any(|aux| DONE_PARTICIPLES.iter().any(|v| t.contains(&format!("{aux} {v}"))));
+            .any(|aux| DONE_PARTICIPLES.iter().any(|v| t.match_indices(&format!(" {aux} {v}")).any(|(i, _)| subject_ok(&t[..i]))));
     // "FINISHED" as a completion token, in capitals: "your research finished" is not a claim.
-    CLAIMS.iter().any(|c| t.contains(c)) || verb_claim || text.contains("FINISHED")
+    CLAIMS.iter().any(|c| at_word_start(c)) || verb_claim || text.contains("FINISHED")
 }
 
 /// E.CLAIM4: a reply's first and last 300 characters -- the whole of a short one.
@@ -5134,9 +5143,14 @@ fn unattempted_side_effect(
             .or_else(|| clause.strip_prefix("now "))
             .unwrap_or(clause);
         let first = clause.split_whitespace().next().unwrap_or("");
-        // "make sure ...", "make it so", "set up" read as a change only with a thing to change.
-        let idiom = first == "make" && matches!(clause.split_whitespace().nth(1), Some("sure" | "sense" | "it" | "up" | "do" | "time"));
-        if CHANGING.contains(&first) && !idiom {
+        // #59: these words are nouns and idioms as often as verbs ("Schedule for today?", "Book
+        // recommendations for me", "Move on to the weather", "make sure ..."). As a request each needs
+        // an object after it -- an article or a pronoun -- and is not a question.
+        const NEEDS_OBJECT: [&str; 5] = ["make", "move", "rename", "schedule", "book"];
+        const DETERMINERS: [&str; 14] = ["a", "an", "the", "my", "me", "our", "this", "that", "these", "those", "your", "his", "her", "their"];
+        let noun_use = NEEDS_OBJECT.contains(&first)
+            && (clause.ends_with('?') || !clause.split_whitespace().nth(1).is_some_and(|w| DETERMINERS.contains(&w)));
+        if CHANGING.contains(&first) && !noun_use {
             let words: Vec<&str> = clause.split_whitespace().take(9).collect();
             return Some(words.join(" "));
         }

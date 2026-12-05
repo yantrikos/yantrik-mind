@@ -18939,8 +18939,27 @@ mod desktop_consent_and_stall_wiring {
         let r = run_with(ask, vec![read(), Step::Say(claim), write, Step::Say(claim)], vec!["UNUSED"], vec!["UNUSED"]).await;
         // (A one-request turn ends at its write and is composed from the log: no correction on it.)
         assert!(!r.reply.contains(crate::CHANGE_CORRECTION) && r.reply == "COMPOSED FROM THE WORK LOG", "{}", r.reply);
-        // The request itself: one read of the calendar is not the whole of "make a note ...".
         let looked: std::collections::BTreeMap<String, usize> = [("upcoming".to_string(), 1)].into();
+        // A read answer is left alone: a name that ends in "i", and things that happened in the world.
+        for said in [
+            "Ravi sent you the report on Monday.", "Ali moved the meeting to 3.", "Priti set it for Friday.", "Your wifi set up is done by IT.",
+            "The release has been moved to Tuesday.", "The invite has been sent by Sam.", "Meetings are now booked on Thursdays.",
+            "Here is the week. Ravi sent the agenda; the standup has been moved to 10.",
+        ] {
+            assert!(!crate::claims_a_change(said), "a read answer read as a claim: {said}");
+        }
+        // The Mind's own work, said of "it", "the note", "the file" or "your ...".
+        for said in ["Done: it has been saved.", "The note has been created.", "The file is now written.", "Your reminder is now saved.", "Ravi asked. I sent it."] {
+            assert!(crate::claims_a_change(said), "{said}");
+        }
+        // A request that opens with a verb word used as a noun or an idiom is not a write request.
+        for asked in ["Schedule for today?", "Book recommendations for me", "Move on to the weather", "Make sure the calendar is right", "Schedule for the week?"] {
+            assert!(crate::unattempted_side_effect(asked, &looked).is_none(), "{asked}");
+        }
+        for asked in ["Book the dentist for Tuesday", "Schedule a call with Sam", "Move my 3pm to 4", "Rename the note to plan"] {
+            assert!(crate::unattempted_side_effect(asked, &looked).is_some(), "{asked}");
+        }
+        // The request itself: one read of the calendar is not the whole of "make a note ...".
         assert!(crate::unattempted_side_effect(ask, &looked).is_some(), "one read of the calendar looked like the whole job");
         assert!(crate::unattempted_side_effect("Make sure the calendar is right", &looked).is_none());
         assert!(crate::unattempted_side_effect("What's on this week?", &looked).is_none());
@@ -19002,6 +19021,50 @@ mod desktop_consent_and_stall_wiring {
         // Not a period: told so, nothing read.
         let (bad, _, calls) = upcoming_with_desktop_args(vec![reply], &[], serde_json::json!({"period": "fortnight"})).await;
         assert!(bad.contains("not a period I know") && calls.is_empty(), "{bad}");
+    }
+
+    /// #59: the `answer` exit with the completion check off, or with a verdict it cannot use, still
+    /// catches a write claim with no write: the `claims_a_change` gate does not depend on the check.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_answer_exit_catches_a_write_claim_without_the_completion_check() {
+        let said = serde_json::json!({"text": "I've made the checklist note."});
+        let read = || Step::Call("recall", serde_json::json!({"query": "hike"}));
+        let answer = || Step::Call("answer", said.clone());
+        for (on, verdicts) in [(false, vec!["UNUSED"]), (true, vec!["unusable", "unusable", "unusable", "unusable"])] {
+            let r = run_parts(on, vec![read(), answer(), answer(), answer(), answer(), answer()], verdicts, vec!["UNUSED"]).await;
+            assert!(r.log.contains(crate::CHANGE_UNBACKED), "completion_check {on}: not sent back");
+            assert!(r.reply.contains(crate::CHANGE_CORRECTION), "completion_check {on}: the claim stood: {}", r.reply);
+        }
+    }
+
+    /// #60: people's key dates on the days of the period are listed, past days included.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_birthday_on_a_past_day_of_the_week_is_in_the_period() {
+        let today = super::local_now().date_naive();
+        let monday = today - chrono::Duration::days(i64::from(chrono::Datelike::weekday(&today).num_days_from_monday()));
+        let (this_day, last_day) = (monday, monday - chrono::Duration::days(4));
+        let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+        let mm = |d: chrono::NaiveDate| d.format("%m-%d").to_string();
+        mem.profile_set(
+            "people_profiles",
+            &serde_json::json!([
+                {"name": "Arun", "relationship": "friend", "dates": [{"label": "birthday", "mmdd": mm(this_day)}]},
+                {"name": "Mira", "relationship": "friend", "dates": [{"label": "anniversary", "mmdd": mm(last_day)}]},
+                {"name": "Zed", "relationship": "friend", "dates": [{"label": "birthday", "mmdd": mm(monday + chrono::Duration::days(20))}]}
+            ])
+            .to_string(),
+        )
+        .await
+        .unwrap();
+        let pool = InferencePool::new(Arc::new(mind_inference::ScriptedLLM::new("")) as Arc<dyn LLMBackend>, 1);
+        let conv = ConversationEngine::new(Arc::new(mem) as Arc<dyn MemoryFacade>, pool, "YM");
+        let this = conv.run_agent_tool("upcoming", &serde_json::json!({"period": "this week"})).await;
+        assert!(this.contains("Arun's birthday") && !this.contains("Mira") && !this.contains("Zed"), "{this}");
+        let last = conv.run_agent_tool("upcoming", &serde_json::json!({"period": "last week"})).await;
+        assert!(last.contains("Mira's anniversary") && !last.contains("Arun") && !last.contains("Zed"), "{last}");
+        // The forward window is what it was: Zed's date, 20 days on from Monday, is in range only when it is still ahead.
+        let ahead = conv.upcoming_people_dates(60).await;
+        assert!(ahead.iter().all(|(_, _, d, _)| *d >= 0), "{ahead:?}");
     }
 
     /// E.GROUND1 (561: nine turns of "it needs your approval" from lapsed cards, with nothing tried):

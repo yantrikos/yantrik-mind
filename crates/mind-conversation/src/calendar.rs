@@ -321,7 +321,6 @@ Only the reminders I keep are below."
     pub(crate) async fn spine_between(&self, floor: i64, horizon: i64) -> Vec<(i64, String, Option<String>)> {
         let today = local_now();
         let now = today.timestamp_millis();
-        let days = (horizon - now + 86_399_999).div_euclid(86_400_000);
         let mut out: Vec<(i64, String, Option<String>)> = Vec::new();
         for e in self.load_calendar().await {
             let ms = e.get("when_ms").and_then(|x| x.as_i64()).unwrap_or(0);
@@ -342,12 +341,13 @@ Only the reminders I keep are below."
                 out.push((ms, format!("{when}: {title}{src}"), None));
             }
         }
-        // People's key dates roll forward from today, so a range wholly in the past has none.
-        let ahead = if days >= 0 { self.upcoming_people_dates(days).await } else { Vec::new() };
-        for (name, label, d, mmdd) in ahead {
-            let ms = now + d * 86_400_000;
-            if ms >= floor && ms <= horizon {
-                out.push((ms, format!("{mmdd}: {name}'s {label}"), None));
+        // People's key dates on the days of the range, past days included (#60). A date has a day, not
+        // a time: it sits at local noon, so the range's own edges never cut it.
+        let day_of = |ms: i64| chrono::DateTime::from_timestamp_millis(ms).map(|t| t.with_timezone(today.offset()).date_naive());
+        if let (Some(from_day), Some(to_day)) = (day_of(floor), day_of(horizon)) {
+            for (name, label, date, mmdd) in self.people_dates_between(from_day, to_day).await {
+                let noon = date.and_hms_opt(12, 0, 0).and_then(|t| t.and_local_timezone(*today.offset()).single()).map_or(now, |t| t.timestamp_millis());
+                out.push((noon, format!("{mmdd}: {name}'s {label}"), None));
             }
         }
         let (reminders, _) = self.split_tasks().await;

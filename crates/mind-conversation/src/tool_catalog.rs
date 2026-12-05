@@ -23,7 +23,7 @@ pub(crate) const CORE_HEAD: &str = "CORE TOOLS (always available; use ONE per st
 - drop_reminder {words}: when they say to drop/cancel/stop tracking something, CLOSE it for real — this clears matching reminders, threads, watches, and planned items everywhere. Never just SAY something is dropped: call this, then report what it closed\n\
 - forget {what}: when they ask you to FORGET or DELETE something they told you (a code, a password, a private fact), ERASE that exact text from everywhere in your memory — it asks them to confirm first. 'what' is the secret ITSELF (the code, the password, the exact words), never a sentence about it; recall first if you need it. Never say something is forgotten unless this tool erased it\n\
 - now {}: the current date and time\n\
-- upcoming {days}: what's coming up in the next N days (default 7) -- calendar entries, people's key dates and open reminders, the full list\n\
+- upcoming {days} or {period}: what's coming up in the next N days (default 7) -- calendar entries, people's key dates and open reminders, the full list. For 'this week', 'next week', 'last week', 'this weekend' or 'today' pass period (Monday to Sunday, past days included) -- never days, which only looks forward\n\
 - myself {}: your LIVE setup — providers, model lanes, keys present, mounted packs. ANY question about your own configuration is answered from THIS, never from memory: your memories about your own code are history, not state\n\
 MOST-RELEVANT TOOLS for this message (native — prefer these; do NOT build a skill for a task they cover):";
 
@@ -384,8 +384,8 @@ fn core_meta_schemas() -> Vec<Value> {
         ),
         arg_schema(
             "upcoming",
-            "what's coming up in the next N days (default 7): calendar entries, people's key dates and the open reminders -- the full list",
-            &[("days", false)],
+            "what's coming up in the next N days (default 7): calendar entries, people's key dates and the open reminders -- the full list. For a calendar period -- period: this week / next week / last week / this weekend / today -- pass period instead of days: it covers Monday to Sunday, past days included, and names the dates",
+            &[("days", false), ("period", false)],
         ),
         arg_schema(
             "draft_email",

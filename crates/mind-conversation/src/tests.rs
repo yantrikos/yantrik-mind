@@ -17904,6 +17904,12 @@ mod desktop_consent_and_stall_wiring {
 
     /// E.CAL2c: the same, with `open` undated reminders kept.
     async fn upcoming_with_desktop_and(replies: Vec<&str>, open: &[&str]) -> (String, usize) {
+        let (out, left, _) = upcoming_with_desktop_args(replies, open, serde_json::json!({})).await;
+        (out, left)
+    }
+
+    /// #60: the same, with the `upcoming` arguments given, and the `os_act` calls the desktop saw.
+    async fn upcoming_with_desktop_args(replies: Vec<&str>, open: &[&str], args: serde_json::Value) -> (String, usize, Vec<serde_json::Value>) {
         let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
         for t in open {
             mem.add_task(t, "medium", None).await.unwrap();
@@ -17931,9 +17937,10 @@ mod desktop_consent_and_stall_wiring {
             vec![Capability::LocalControl],
         ));
         let conv = ConversationEngine::new(Arc::new(mem) as Arc<dyn MemoryFacade>, pool, "YM").with_mcp(hub.clone()).with_runtime(runtime);
-        let out = conv.run_agent_tool("upcoming", &serde_json::json!({})).await;
+        let out = conv.run_agent_tool("upcoming", &args).await;
         let left = hub.scripted_responses_remaining("mcp.yantrik-os.os_act").unwrap_or(99);
-        (out, left)
+        let calls = hub.scripted_calls().iter().filter(|(t, _)| t.ends_with("os_act")).map(|(_, a)| a.clone()).collect();
+        (out, left, calls)
     }
 
     /// E.CAL2c (541: "Nothing is scheduled for you this week" beside a listed event): next to a
@@ -18907,6 +18914,170 @@ mod desktop_consent_and_stall_wiring {
         assert!(!crate::claims_a_change(&body), "an essay's content read as a claimed change");
         assert!(crate::claims_a_change(&format!("I wrote the guide to ~/haiku.md.\n{body}")));
         assert!(crate::claims_a_change(&format!("{body}\nI've saved it.")));
+    }
+
+    /// #59 (test VM, 5 Dec: "Make a note summarising this week's calendar" -> one `upcoming`, then
+    /// "I've made the note", with no note on disk): a reply that says something was made, sent, moved
+    /// or deleted needs a write call this turn. Sent back once; then the reply carries the correction
+    /// instead of standing as the claim. A real write lets it stand.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_note_claimed_after_only_a_read_is_not_sent_as_made() {
+        let claim = "I've made the note. Here's what it covers: Monday dentist, Tuesday standup, Friday dinner.";
+        let ask = "Make a note summarising this week's calendar";
+        let read = || Step::Call("upcoming", serde_json::json!({"days": 7}));
+        // (Spare steps: other nudges -- look at the desktop, the part not yet done -- take one each.)
+        let r = run_with(ask, vec![read(), Step::Say(claim), Step::Say(claim), Step::Say(claim), Step::Say(claim)], vec!["UNUSED"], vec!["UNUSED"]).await;
+        assert!(r.prompts.iter().any(|p| p.contains(crate::CHANGE_UNBACKED)), "the claim was not sent back");
+        assert_ne!(r.reply, claim, "the unbacked claim was sent as it was");
+        assert!(r.reply.contains(crate::CHANGE_CORRECTION), "the reply does not say nothing was written: {}", r.reply);
+        // Sent back, the model says plainly that it did not: that is sent as it is.
+        let plain = "I have not made the note yet; here is the summary.";
+        let r = run_with(ask, vec![read(), Step::Say(claim), Step::Say(plain), Step::Say(plain), Step::Say(plain)], vec!["UNUSED"], vec!["UNUSED"]).await;
+        assert!(r.reply.starts_with(plain) && !r.reply.contains(claim) && !r.reply.contains(crate::CHANGE_CORRECTION), "{}", r.reply);
+        // Sent back, the model does the write: the claim then stands.
+        let write = Step::Call("remember", serde_json::json!({"text": "This week: dentist, standup, dinner"}));
+        let r = run_with(ask, vec![read(), Step::Say(claim), write, Step::Say(claim)], vec!["UNUSED"], vec!["UNUSED"]).await;
+        // (A one-request turn ends at its write and is composed from the log: no correction on it.)
+        assert!(!r.reply.contains(crate::CHANGE_CORRECTION) && r.reply == "COMPOSED FROM THE WORK LOG", "{}", r.reply);
+        let looked: std::collections::BTreeMap<String, usize> = [("upcoming".to_string(), 1)].into();
+        // A read answer is left alone: a name that ends in "i", and things that happened in the world.
+        for said in [
+            "Ravi sent you the report on Monday.", "Ali moved the meeting to 3.", "Priti set it for Friday.", "Your wifi set up is done by IT.",
+            "The release has been moved to Tuesday.", "The invite has been sent by Sam.", "Meetings are now booked on Thursdays.",
+            "Here is the week. Ravi sent the agenda; the standup has been moved to 10.",
+            "Ravi wrote the agenda.", "Sam ran the standup.", "Your dentist appointment has been moved to Tuesday.",
+            "Your 3pm is now cancelled.", "Your 3pm has been moved to 4.",
+        ] {
+            assert!(!crate::claims_a_change(said), "a read answer read as a claim: {said}");
+        }
+        // The Mind's own work, said of "it", "the note", "the file" or "your ...".
+        for said in [
+            "Done: it has been saved.", "The note has been created.", "The file is now written.", "Your reminder is now saved.",
+            "Ravi asked. I sent it.", "The new note has been saved.", "The note 'Week summary' has been created.",
+            "Your list is now saved.", "Wrote the summary to ~/week.md.", "Ran the page check.",
+        ] {
+            assert!(crate::claims_a_change(said), "{said}");
+        }
+        // What this turn's request names is the thing it may claim to have changed.
+        assert!(crate::claims_a_change_about("Your dentist appointment has been moved to Tuesday.", "Move my dentist appointment to Tuesday"));
+        assert!(!crate::claims_a_change_about("Your dentist appointment has been moved to Tuesday.", "What is on this week?"));
+        // A request that opens with a verb word used as a noun or an idiom is not a write request.
+        for asked in ["Schedule for today?", "Book recommendations for me", "Move on to the weather", "Make sure the calendar is right", "Schedule for the week?", "Book", "Make it so"] {
+            assert!(crate::unattempted_side_effect(asked, &looked).is_none(), "{asked}");
+        }
+        for asked in [
+            "Book the dentist for Tuesday", "Schedule a call with Sam", "Move my 3pm to 4", "Rename the note to plan", "Move it to Friday",
+            "Schedule lunch with Sam", "Book Sam for Tuesday", "Book flights to Pune", "Make notes from this week",
+            "Make dinner reservations", "Rename it to plan",
+        ] {
+            assert!(crate::unattempted_side_effect(asked, &looked).is_some(), "{asked}");
+        }
+        // The request itself: one read of the calendar is not the whole of "make a note ...".
+        assert!(crate::unattempted_side_effect(ask, &looked).is_some(), "one read of the calendar looked like the whole job");
+        assert!(crate::unattempted_side_effect("Make sure the calendar is right", &looked).is_none());
+        assert!(crate::unattempted_side_effect("What's on this week?", &looked).is_none());
+        // The verbs a write is reported with, first person or as what became of the thing.
+        for said in [
+            "I've made the note.", "I made the note.", "I have made the note.", "I sent it to Sam.", "I've moved the meeting.",
+            "I deleted the old note.", "The note has been created.", "Your reminder is now saved.", "I just made it.",
+        ] {
+            assert!(crate::claims_a_change(said), "{said}");
+        }
+        for said in ["Here is your week: dentist on Monday, standup on Tuesday.", "Nothing was made or sent.", "You made good time on Monday."] {
+            assert!(!crate::claims_a_change(said), "{said}");
+        }
+    }
+
+    /// #59: the completion check also runs on the `answer` action, and a sentence it flags that reads as
+    /// a write -- in the middle of a long reply, where the edge check does not look -- over a turn with
+    /// no write is sent back once, then corrected.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_completion_check_runs_on_a_direct_answer_and_flags_written_claims() {
+        const ALL_DONE: &str = r#"{"parts":[{"part":"put the hike on my calendar","status":"done","reason":"none"}],"unsupported":[]}"#;
+        let read = || Step::Call("recall", serde_json::json!({"query": "hike"}));
+        // The `answer` action after a read: the check ran.
+        let said = serde_json::json!({"text": "The hike is on Saturday."});
+        let r = run_parts(true, vec![read(), Step::Call("answer", said)], vec![ALL_DONE], vec!["UNUSED"]).await;
+        assert_eq!((r.checks, r.reply.as_str()), (1, "The hike is on Saturday."), "no completion check on the answer action");
+        // A written claim only the check can see: past the first 300 characters and before the last 300.
+        let filler = "The week is busy but it has some space in it. ".repeat(14);
+        let reply: &'static str = Box::leak(format!("Here is the week. {filler}I made the checklist note on disk. {filler}That is all.").into_boxed_str());
+        assert!(!crate::claims_a_change(reply), "the edge check already sees it");
+        let at = crate::completion::sentences(reply).iter().position(|p| p.contains("I made the checklist note")).unwrap() + 1;
+        let flagged: &'static str = Box::leak(format!(r#"{{"parts":[{{"part":"x","status":"done","reason":"none"}}],"unsupported":[{at}]}}"#).into_boxed_str());
+        let r = run_parts(true, vec![read(), Step::Say(reply), Step::Say(reply), Step::Say(reply), Step::Say(reply), Step::Say(reply)], vec![flagged, flagged, flagged, flagged], vec!["UNUSED"]).await;
+        assert!(r.log.contains(crate::CHANGE_UNBACKED), "the flagged claim was not sent back");
+        assert!(r.reply.contains(crate::CHANGE_CORRECTION), "the flagged claim stood: {}", r.reply);
+        // A real write this turn: the flag changes nothing.
+        let write = Step::Call("remember", serde_json::json!({"text": "hike on Saturday"}));
+        let r = run_parts(true, vec![write, Step::Say(reply)], vec![flagged], vec!["UNUSED"]).await;
+        assert!(!r.reply.contains(crate::CHANGE_CORRECTION), "{}", r.reply);
+    }
+
+    /// #60: `upcoming` with a period reads the calendar for that Monday-to-Sunday range through the
+    /// OS's `events_between`, and names the dates; with days it keeps its forward window.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn upcoming_for_a_period_reads_the_calendar_week_and_names_its_dates() {
+        let reply = "Done \u{2014} Calendar\naccepted: True, settled: True\n[{\"title\":\"Dentist\",\"start\":\"2026-12-01T09:00:00\",\"is_all_day\":false}]";
+        let (out, _, calls) = upcoming_with_desktop_args(vec![reply], &[], serde_json::json!({"period": "this week"})).await;
+        let today = super::local_now().date_naive();
+        let monday = today - chrono::Duration::days(i64::from(chrono::Datelike::weekday(&today).num_days_from_monday()));
+        let asked = calls.first().expect("the calendar was not read");
+        assert_eq!(asked["action"], "events_between", "{asked}");
+        assert_eq!(asked["args"]["from"], monday.format("%Y-%m-%d").to_string(), "{asked}");
+        assert_eq!(asked["args"]["to"], (monday + chrono::Duration::days(6)).format("%Y-%m-%d").to_string(), "{asked}");
+        assert!(out.contains("Covering ") && out.contains("Dentist") && out.contains('\u{2013}'), "the dates are not named: {out}");
+        // `days` keeps its forward window: today to today + 7.
+        let (_, _, calls) = upcoming_with_desktop_args(vec![reply], &[], serde_json::json!({"days": 7})).await;
+        assert_eq!(calls[0]["args"]["from"], today.format("%Y-%m-%d").to_string(), "{calls:?}");
+        assert_eq!(calls[0]["args"]["to"], (today + chrono::Duration::days(7)).format("%Y-%m-%d").to_string(), "{calls:?}");
+        // Not a period: told so, nothing read.
+        let (bad, _, calls) = upcoming_with_desktop_args(vec![reply], &[], serde_json::json!({"period": "fortnight"})).await;
+        assert!(bad.contains("not a period I know") && calls.is_empty(), "{bad}");
+    }
+
+    /// #59: the `answer` exit with the completion check off, or with a verdict it cannot use, still
+    /// catches a write claim with no write: the `claims_a_change` gate does not depend on the check.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_answer_exit_catches_a_write_claim_without_the_completion_check() {
+        let said = serde_json::json!({"text": "I've made the checklist note."});
+        let read = || Step::Call("recall", serde_json::json!({"query": "hike"}));
+        let answer = || Step::Call("answer", said.clone());
+        for (on, verdicts) in [(false, vec!["UNUSED"]), (true, vec!["unusable", "unusable", "unusable", "unusable"])] {
+            let r = run_parts(on, vec![read(), answer(), answer(), answer(), answer(), answer()], verdicts, vec!["UNUSED"]).await;
+            assert!(r.log.contains(crate::CHANGE_UNBACKED), "completion_check {on}: not sent back");
+            assert!(r.reply.contains(crate::CHANGE_CORRECTION), "completion_check {on}: the claim stood: {}", r.reply);
+        }
+    }
+
+    /// #60: people's key dates on the days of the period are listed, past days included.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_birthday_on_a_past_day_of_the_week_is_in_the_period() {
+        let today = super::local_now().date_naive();
+        let monday = today - chrono::Duration::days(i64::from(chrono::Datelike::weekday(&today).num_days_from_monday()));
+        let (this_day, last_day) = (monday, monday - chrono::Duration::days(4));
+        let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+        let mm = |d: chrono::NaiveDate| d.format("%m-%d").to_string();
+        mem.profile_set(
+            "people_profiles",
+            &serde_json::json!([
+                {"name": "Arun", "relationship": "friend", "dates": [{"label": "birthday", "mmdd": mm(this_day)}]},
+                {"name": "Mira", "relationship": "friend", "dates": [{"label": "anniversary", "mmdd": mm(last_day)}]},
+                {"name": "Zed", "relationship": "friend", "dates": [{"label": "birthday", "mmdd": mm(monday + chrono::Duration::days(20))}]}
+            ])
+            .to_string(),
+        )
+        .await
+        .unwrap();
+        let pool = InferencePool::new(Arc::new(mind_inference::ScriptedLLM::new("")) as Arc<dyn LLMBackend>, 1);
+        let conv = ConversationEngine::new(Arc::new(mem) as Arc<dyn MemoryFacade>, pool, "YM");
+        let this = conv.run_agent_tool("upcoming", &serde_json::json!({"period": "this week"})).await;
+        assert!(this.contains("Arun's birthday") && !this.contains("Mira") && !this.contains("Zed"), "{this}");
+        let last = conv.run_agent_tool("upcoming", &serde_json::json!({"period": "last week"})).await;
+        assert!(last.contains("Mira's anniversary") && !last.contains("Arun") && !last.contains("Zed"), "{last}");
+        // The forward window is what it was: Zed's date, 20 days on from Monday, is in range only when it is still ahead.
+        let ahead = conv.upcoming_people_dates(60).await;
+        assert!(ahead.iter().all(|(_, _, d, _)| *d >= 0), "{ahead:?}");
     }
 
     /// E.GROUND1 (561: nine turns of "it needs your approval" from lapsed cards, with nothing tried):

@@ -165,12 +165,54 @@ Only the reminders I keep are below."
         out
     }
 
+    /// #60: what is on for a calendar period -- "this week" is Monday to Sunday, past days included --
+    /// read from the desktop calendar with `events_between(from, to)` for exactly that range, beside
+    /// the reminders and dates the Mind holds inside it. The answer names the dates it covers.
+    pub(crate) async fn period_list(&self, range: &crate::period::DateRange, ctx: &mind_types::AccessContext) -> String {
+        let offset = *local_now().offset();
+        let edge = |d: chrono::NaiveDate, end: bool| {
+            let t = if end { d.and_hms_opt(23, 59, 59) } else { d.and_hms_opt(0, 0, 0) };
+            t.and_then(|t| t.and_local_timezone(offset).single()).map_or(0, |t| t.timestamp_millis())
+        };
+        let (floor, horizon) = (edge(range.from, false), edge(range.to, true));
+        let desk = if self.desktop_attached() { Some(self.desktop_calendar_between(range.from, range.to).await) } else { None };
+        let spine = self.with_told_between(self.spine_between(floor, horizon).await, floor, horizon, ctx).await;
+        let today = format!("Today is {}.", local_now().format("%a %-d %b"));
+        let mut out = format!("{today}\nCovering {} (calendar days, past ones included).", range.label);
+        match &desk {
+            Some(Ok(lines)) if !lines.is_empty() => {
+                out.push_str("\nOn your calendar:");
+                lines.iter().for_each(|l| out.push_str(&format!("\n- {l}")));
+            }
+            Some(Ok(_)) => out.push_str("\nOn your calendar: nothing."),
+            Some(Err(())) => out.push_str("\nThe desktop calendar could not be read, so what is on it is unknown -- say that first."),
+            None => {}
+        }
+        let scoped = desk.is_some();
+        if spine.is_empty() {
+            if !scoped {
+                out.push_str("\nNothing is on for that period.");
+            }
+        } else {
+            out.push_str(if scoped { "\nMy reminders and dates in that period:" } else { "\nIn that period:" });
+            for (_, line, _) in &spine {
+                out.push_str(&format!("\n- {line}"));
+            }
+        }
+        out
+    }
+
     /// E.CAL1: the desktop calendar's events in the next `days`, as lines -- `Err` when it cannot be
     /// read. calendar-service starts on demand: on "no socket" it is started ONCE, then asked again.
     async fn desktop_calendar_lines(&self, days: i64) -> std::result::Result<Vec<String>, ()> {
         let today = local_now().date_naive();
-        let end = today + chrono::Duration::days(days);
-        let (from, to) = (today.format("%Y-%m-%d").to_string(), end.format("%Y-%m-%d").to_string());
+        self.desktop_calendar_between(today, today + chrono::Duration::days(days)).await
+    }
+
+    /// #60: the desktop calendar's events from `from` to `to`, inclusive -- `events_between` over a
+    /// calendar-week range, past days included.
+    async fn desktop_calendar_between(&self, from: chrono::NaiveDate, to: chrono::NaiveDate) -> std::result::Result<Vec<String>, ()> {
+        let (from, to) = (from.format("%Y-%m-%d").to_string(), to.format("%Y-%m-%d").to_string());
         // E.CAL4 (520 at 2299, turn 1165: "unknown action 'list_events'; this app offers: ...
         // events_between ..."): the action the Calendar app's own describe offers.
         let ask = calendar_read(CALENDAR_READ, &from, &to);
@@ -196,10 +238,14 @@ Only the reminders I keep are below."
     /// `days`, as `upcoming` rows -- read with the speaker's own context, so a member never sees the
     /// primary's private dates. Never the Mind's own hypotheses or inferences.
     pub(crate) async fn told_dates(&self, days: i64, ctx: &mind_types::AccessContext) -> Vec<(i64, String)> {
+        let now = local_now().timestamp_millis();
+        self.told_dates_between(now - 86_400_000 / 2, now + days * 86_400_000, ctx).await
+    }
+
+    /// #60: the same over `floor..=horizon` (epoch ms).
+    pub(crate) async fn told_dates_between(&self, floor: i64, horizon: i64, ctx: &mind_types::AccessContext) -> Vec<(i64, String)> {
         const MONTHS: &str = "january february march april MAY june july august september october november december";
         let today = local_now();
-        let now = today.timestamp_millis();
-        let horizon = now + days * 86_400_000;
         let Ok(beliefs) = self.memory.beliefs_matching_n(MONTHS, 200, ctx).await else { return Vec::new() };
         let mut out = Vec::new();
         for b in beliefs {
@@ -208,7 +254,7 @@ Only the reminders I keep are below."
                 continue;
             }
             let Some(ms) = parse_text_date_ms(&b.statement, &today) else { continue };
-            if ms < now - 86_400_000 / 2 || ms > horizon {
+            if ms < floor || ms > horizon {
                 continue;
             }
             let when = chrono::DateTime::from_timestamp_millis(ms)
@@ -228,8 +274,20 @@ Only the reminders I keep are below."
     /// occasion, so it is not added twice.
     pub(crate) async fn with_told(
         &self,
-        mut spine: Vec<(i64, String, Option<String>)>,
+        spine: Vec<(i64, String, Option<String>)>,
         days: i64,
+        ctx: &mind_types::AccessContext,
+    ) -> Vec<(i64, String, Option<String>)> {
+        let now = local_now().timestamp_millis();
+        self.with_told_between(spine, now - 86_400_000 / 2, now + days * 86_400_000, ctx).await
+    }
+
+    /// #60: `with_told` over `floor..=horizon` (epoch ms).
+    pub(crate) async fn with_told_between(
+        &self,
+        mut spine: Vec<(i64, String, Option<String>)>,
+        floor: i64,
+        horizon: i64,
         ctx: &mind_types::AccessContext,
     ) -> Vec<(i64, String, Option<String>)> {
         let offset = *local_now().offset();
@@ -242,7 +300,7 @@ Only the reminders I keep are below."
                 .map(str::to_lowercase)
                 .collect()
         };
-        for (ms, line) in self.told_dates(days, ctx).await {
+        for (ms, line) in self.told_dates_between(floor, horizon, ctx).await {
             let mine = names(&line);
             let same = spine.iter().any(|(m, l, _)| day(*m) == day(ms) && !names(l).is_disjoint(&mine));
             if !same {
@@ -254,13 +312,19 @@ Only the reminders I keep are below."
     }
 
     pub(crate) async fn upcoming_spine(&self, days: i64) -> Vec<(i64, String, Option<String>)> {
+        let now = local_now().timestamp_millis();
+        self.spine_between(now - 86_400_000 / 2, now + days * 86_400_000).await
+    }
+
+    /// #60: the spine over `floor..=horizon` (epoch ms). `upcoming_spine` is this from half a day ago
+    /// to `days` ahead; a calendar week is this from its Monday to its Sunday.
+    pub(crate) async fn spine_between(&self, floor: i64, horizon: i64) -> Vec<(i64, String, Option<String>)> {
         let today = local_now();
         let now = today.timestamp_millis();
-        let horizon = now + days * 86_400_000;
         let mut out: Vec<(i64, String, Option<String>)> = Vec::new();
         for e in self.load_calendar().await {
             let ms = e.get("when_ms").and_then(|x| x.as_i64()).unwrap_or(0);
-            if ms >= now - 86_400_000 / 2 && ms <= horizon {
+            if ms >= floor && ms <= horizon {
                 let title = e.get("title").and_then(|x| x.as_str()).unwrap_or("?");
                 let src = if e.get("source").and_then(|x| x.as_str()) == Some("ics") {
                     " (ext)"
@@ -277,12 +341,17 @@ Only the reminders I keep are below."
                 out.push((ms, format!("{when}: {title}{src}"), None));
             }
         }
-        for (name, label, d, mmdd) in self.upcoming_people_dates(days).await {
-            out.push((
-                now + d * 86_400_000,
-                format!("{mmdd}: {name}'s {label}"),
-                None,
-            ));
+        // People's key dates on the days of the range, past days included (#60). A date has a day, not
+        // a time: it sits at local noon, and the range's edges keep their time of day.
+        let day_of = |ms: i64| chrono::DateTime::from_timestamp_millis(ms).map(|t| t.with_timezone(today.offset()).date_naive());
+        if let (Some(from_day), Some(to_day)) = (day_of(floor), day_of(horizon)) {
+            for (name, label, date, mmdd) in self.people_dates_between(from_day, to_day).await {
+                let noon = date.and_hms_opt(12, 0, 0).and_then(|t| t.and_local_timezone(*today.offset()).single()).map_or(now, |t| t.timestamp_millis());
+                // The range's own edges still cut: a day that ends past the horizon's time is not in it.
+                if noon >= floor && noon <= horizon {
+                    out.push((noon, format!("{mmdd}: {name}'s {label}"), None));
+                }
+            }
         }
         let (reminders, _) = self.split_tasks().await;
         for t in &reminders {
@@ -297,7 +366,7 @@ Only the reminders I keep are below."
                 // dated 8–17 July, in_days -36 to -28. The client compounded it by rendering every
                 // non-positive in_days as "today", so month-old commitments read as due now. Same
                 // half-day floor as events: something due this morning is still worth seeing tonight.
-                if ms >= now - 86_400_000 / 2 && ms <= horizon {
+                if ms >= floor && ms <= horizon {
                     let mut short: String = t.description.chars().take(90).collect();
                     if t.description.chars().count() > 90 {
                         short.push('…'); // a silent mid-phrase cut ("…by July 1") reads as wrong data

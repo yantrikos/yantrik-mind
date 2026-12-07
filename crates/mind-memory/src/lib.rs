@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 
 pub mod receipts;
+pub mod erase;
 
 use async_trait::async_trait;
 use rusqlite::OptionalExtension;
@@ -77,6 +78,12 @@ enum Cmd {
     ForgetMemory {
         rid: String,
         reply: Reply<bool>,
+    },
+    /// E.ERASE1: erase a literal from every copy in the store (`apply`), or count where it lives.
+    EraseLiteral {
+        needle: String,
+        apply: bool,
+        reply: Reply<erase::EraseReport>,
     },
     RememberObservation {
         text: String,
@@ -167,6 +174,12 @@ enum Cmd {
         limit: usize,
         viewer: Option<String>,
         reply: Reply<Vec<(String, String)>>,
+    },
+    MessagesSinceVisible {
+        after_id: i64,
+        limit: usize,
+        viewer: String,
+        reply: Reply<Vec<(i64, String, String)>>,
     },
     MessagesSince {
         after_id: i64,
@@ -446,6 +459,14 @@ enum Cmd {
     // retro-dedup: collapse norm_prop/Jaccard near-duplicates written before the write-path dedup existed
     RetroDedupStore {
         reply: Reply<(usize, usize)>,
+    },
+    // E.MEM3: ten copies of one hypothesis remain one (yantrik-os #859, "Rampancy")
+    ConsolidateHypotheses {
+        reply: Reply<usize>,
+    },
+    HypothesisHeld {
+        text: String,
+        reply: Reply<bool>,
     },
     // immune harness: point-in-time snapshot of the live DB (seeded-belief trials run on the COPY)
     SnapshotTo {
@@ -3719,6 +3740,62 @@ fn quarantine_rid(db: &YantrikDB, rid: &str, reason: &str) -> std::result::Resul
     Ok(gone)
 }
 
+/// E.ERASE1, on the actor thread: the engine's own tombstones first (so its graph, caches and
+/// vector index let go), then the store sweep, then compaction, then the after-count.
+fn erase_literal_in(db: &YantrikDB, path: &str, needle: &str, apply: bool) -> std::result::Result<erase::EraseReport, String> {
+    let lc = erase::check_needle(needle)?;
+    let mut report = erase::EraseReport::default();
+    if !apply {
+        report.swept = erase::sweep(&db.conn(), &lc, false)?;
+        report.remaining_cells = report.swept.total();
+        report.remaining_bytes = erase::raw_byte_hits(path, &lc);
+        return Ok(report);
+    }
+    for n in all_beliefs(db) {
+        let statement = node_prop(&n).map_or_else(|| n.label.clone(), |s| s.to_string());
+        if statement.to_ascii_lowercase().contains(&lc) || n.label.to_ascii_lowercase().contains(&lc) {
+            if db.tombstone_cognitive_node(n.id).map_err(|e| e.to_string())? {
+                // Fingerprinted and redacted by the ledger; the sweep below clears any preview.
+                let _ = record_tombstone(db, &statement, "user-erased");
+                report.beliefs_tombstoned += 1;
+            }
+        }
+    }
+    let rids: Vec<String> = db
+        .conn()
+        .prepare("SELECT rid FROM memories WHERE consolidation_status != 'tombstoned' AND instr(lower(text), ?1) > 0")
+        .and_then(|mut s| s.query_map([&lc], |r| r.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>())
+        .map_err(|e| e.to_string())?;
+    for rid in rids {
+        if db.forget(&rid).map_err(|e| e.to_string())? {
+            report.memories_tombstoned += 1;
+        }
+    }
+    {
+        let conn = db.conn();
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| e.to_string())?;
+        match erase::sweep(&conn, &lc, true) {
+            Ok(swept) => {
+                conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+                report.swept = swept;
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(e);
+            }
+        }
+        erase::compact(&conn)?;
+        report.remaining_cells = erase::sweep(&conn, &lc, false)?.total();
+    }
+    report.remaining_bytes = erase::raw_byte_hits(path, &lc);
+    eprintln!(
+        "[memory] erase: {} belief(s) and {} memory(ies) tombstoned, {} cell(s) rewritten, {} row(s) deleted; left: {} cell(s), {:?} byte hit(s)",
+        report.beliefs_tombstoned, report.memories_tombstoned, report.swept.total(), report.swept.rows_deleted,
+        report.remaining_cells, report.remaining_bytes
+    );
+    Ok(report)
+}
+
 /// Belief-lifecycle storage: the tombstone ledger. One row per forgotten
 /// proposition, carrying WHY — readable after the fact, unlike the row it
 /// marks, so "user-deleted" stays forever distinguishable from dedup/hygiene.
@@ -4016,7 +4093,8 @@ fn retro_dedup_beliefs(db: &YantrikDB) -> usize {
         let canon = norm_prop(prop);
         if let Some(&survivor_id) = seen.get(&canon) {
             if let NodePayload::Belief(b) = &node.payload {
-                if b.log_odds != 0.0 {
+                // E.MEM3: a repeated hypothesis is not corroboration -- its weight is not added.
+                if b.log_odds != 0.0 && !is_hypothesis(prop) {
                     let ev = YEvidence {
                         target_belief: survivor_id,
                         weight: b.log_odds,
@@ -4032,6 +4110,140 @@ fn retro_dedup_beliefs(db: &YantrikDB) -> usize {
             merged += 1;
         } else {
             seen.insert(canon, node.id);
+        }
+    }
+    merged
+}
+
+/// E.MEM3: is this proposition one of the Mind's own hypotheses (the DMN's "(hypothesis) …")?
+fn is_hypothesis(prop: &str) -> bool {
+    prop.trim_start().to_lowercase().starts_with("(hypothesis)")
+}
+
+/// E.MEM3: what a hypothesis is ABOUT -- its names in order of appearance, the names fit to anchor
+/// it, and its months (Nov -> november) and numbers.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct HypothesisSubject {
+    names: Vec<String>,
+    anchors: Vec<String>,
+    words: std::collections::HashSet<String>,
+}
+
+/// E.MEM3/E.MEM3b: read a hypothesis's subject. A month counts only when written as one
+/// (capitalised), so the modal "may" is not May. A sentence-opening word ("Between", "Late",
+/// "Crammed") is a name but not an anchor, unless it is a possessive ("Priya's").
+pub(crate) fn hypothesis_subject(prop: &str) -> HypothesisSubject {
+    const MONTHS: [&str; 12] = [
+        "january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
+        "november", "december",
+    ];
+    const COMMON: [&str; 41] = [
+        "the", "a", "an", "this", "that", "these", "those", "it", "its", "if", "when", "both", "one", "two",
+        "three", "four", "five", "in", "on", "with", "and", "but", "is", "are", "why", "what", "how", "there",
+        "their", "they", "hypothesis", "user", "i", "my", "your", "you", "all", "each", "maybe", "perhaps", "so",
+    ];
+    let body = prop.trim_start();
+    let body = if body.to_lowercase().starts_with("(hypothesis)") { &body["(hypothesis)".len()..] } else { body };
+    let mut out = HypothesisSubject::default();
+    let mut initial = true;
+    let mut rest = body;
+    while let Some(start) = rest.find(|c: char| c.is_alphanumeric() || matches!(c, '.' | '!' | '?')) {
+        rest = &rest[start..];
+        if rest.starts_with(['.', '!', '?']) {
+            initial = true;
+            rest = &rest[1..];
+            continue;
+        }
+        let end = rest.find(|c: char| !c.is_alphanumeric()).unwrap_or(rest.len());
+        let (tok, after) = rest.split_at(end);
+        rest = after;
+        let was_initial = std::mem::replace(&mut initial, false);
+        if tok.chars().count() < 2 {
+            continue;
+        }
+        let low = tok.to_lowercase();
+        let capital = tok.chars().next().is_some_and(char::is_uppercase);
+        if let Some(m) = MONTHS.iter().find(|m| low == **m || (low.len() == 3 && m.starts_with(low.as_str()))) {
+            if capital {
+                out.words.insert(m.to_string());
+            }
+        } else if tok.chars().all(|c| c.is_ascii_digit()) {
+            out.words.insert(low);
+        } else if capital && !COMMON.contains(&low.as_str()) {
+            let possessive = after.starts_with("'s") || after.starts_with("\u{2019}s");
+            if !out.names.contains(&low) {
+                out.names.push(low.clone());
+            }
+            if (!was_initial || possessive) && !out.anchors.contains(&low) {
+                out.anchors.push(low.clone());
+            }
+            out.words.insert(low);
+        }
+    }
+    out.anchors.truncate(2);
+    out
+}
+
+/// E.MEM3b: are two hypotheses one claim? They share two subject words, AND each one's anchors
+/// (its first two names) are among the other's names -- so "Meera + Tanvi, 2 and 6 Dec" is not
+/// "Priya + Arun + Meera within five weeks" for sharing Meera and December. Two hunches with no
+/// names match only on a shared day number; one with names never matches one without.
+pub(crate) fn same_hypothesis(a: &HypothesisSubject, b: &HypothesisSubject) -> bool {
+    if a.words.intersection(&b.words).count() < 2 {
+        return false;
+    }
+    match (a.anchors.is_empty(), b.anchors.is_empty()) {
+        (true, true) => a.words.intersection(&b.words).any(|w| w.chars().all(|c| c.is_ascii_digit())),
+        (false, false) => {
+            a.anchors.iter().all(|n| b.names.contains(n)) && b.anchors.iter().all(|n| a.names.contains(n))
+        }
+        _ => false,
+    }
+}
+
+/// E.MEM3: the hypotheses the store holds, oldest first, with their subjects. Never a belief the
+/// person told: user assertions are not merged into, or by, a hypothesis.
+fn hypothesis_nodes(db: &YantrikDB) -> Vec<(CognitiveNode, HypothesisSubject)> {
+    let mut hyps: Vec<(CognitiveNode, HypothesisSubject)> = all_beliefs(db)
+        .into_iter()
+        .filter(|n| n.attrs.provenance != Provenance::Told)
+        .filter_map(|n| {
+            let prop = node_prop(&n)?.to_string();
+            is_hypothesis(&prop).then(|| (n, hypothesis_subject(&prop)))
+        })
+        .collect();
+    hyps.sort_by_key(|(n, _)| n.attrs.last_updated_ms);
+    hyps
+}
+
+/// E.MEM3: does the store already hold this hypothesis, worded differently (`same_hypothesis`)?
+fn hypothesis_held_db(db: &YantrikDB, text: &str) -> bool {
+    let want = hypothesis_subject(text);
+    hypothesis_nodes(db).iter().any(|(_, s)| same_hypothesis(s, &want))
+}
+
+/// E.MEM3: collapse each cluster of same-subject hypotheses into its OLDEST member. The rest are
+/// tombstoned, so no read sees them, and NO weight moves to the survivor -- ten copies of one
+/// unsupported claim remain one unsupported claim. The survivor keeps a zero-weight evidence link
+/// per merged member, so the merge has its trail. Returns how many were merged.
+fn consolidate_hypotheses_db(db: &YantrikDB) -> usize {
+    let mut survivors: Vec<(NodeId, HypothesisSubject)> = Vec::new();
+    let mut merged = 0usize;
+    for (node, subject) in hypothesis_nodes(db) {
+        if let Some((survivor, _)) = survivors.iter().find(|(_, s)| same_hypothesis(s, &subject)) {
+            let link = YEvidence {
+                target_belief: *survivor,
+                weight: 0.0,
+                source: format!("consolidated-from:{}", node_prop(&node).unwrap_or("").chars().take(80).collect::<String>()),
+                provenance: prov("system"),
+                propagate: false,
+                timestamp: now_secs(),
+            };
+            let _ = db.assert_belief_evidence(&link, &BeliefRevisionConfig::default());
+            let _ = db.tombstone_cognitive_node(node.id);
+            merged += 1;
+        } else {
+            survivors.push((node.id, subject));
         }
     }
     merged
@@ -4476,7 +4688,8 @@ fn recent_messages(
     let mut v: Vec<(String, String)> = match viewer {
         Some(tag) => {
             let mut stmt = conn
-                .prepare("SELECT role, text FROM mind_transcript WHERE scope='shared' OR scope=?1 ORDER BY id DESC LIMIT ?2")
+                // E.NET1j (L3): a shared break (written before E.NET1i stopped it) cuts no one's window.
+                .prepare("SELECT role, text FROM mind_transcript WHERE (scope='shared' OR scope=?1) AND NOT (role='break' AND scope='shared') ORDER BY id DESC LIMIT ?2")
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map(rusqlite::params![tag, limit as i64], |r| {
@@ -4517,6 +4730,25 @@ fn user_turn_times(db: &YantrikDB, since_ms: i64) -> std::result::Result<Vec<i64
         .query_map(rusqlite::params![since_ms], |r| r.get::<_, i64>(0))
         .map_err(|e| e.to_string())?;
     Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
+/// E.NET1i: `messages_since`, only the rows `viewer` (a scope tag) may see -- its own and shared.
+fn messages_since_visible(
+    db: &YantrikDB,
+    after_id: i64,
+    limit: usize,
+    viewer: &str,
+) -> std::result::Result<Vec<(i64, String, String)>, String> {
+    let conn = db.conn();
+    let mut stmt = conn
+        .prepare("SELECT id, role, text FROM mind_transcript WHERE id > ?1 AND (scope='shared' OR scope=?2) AND NOT (role='break' AND scope='shared') ORDER BY id ASC LIMIT ?3")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(rusqlite::params![after_id, viewer, limit as i64], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())
 }
 
 fn messages_since(
@@ -4704,9 +4936,18 @@ impl MemoryHandle {
             .spawn(move || {
                 let gauge = thread_gauge;
                 let db = match YantrikDB::new(&path, dim) {
-                    Ok(d) => { let _ = ready_tx.send(Ok(())); d }
+                    Ok(d) => { let _ = ready_tx.send(Ok(())); std::sync::Arc::new(d) }
                     Err(e) => { let _ = ready_tx.send(Err(e.to_string())); return; }
                 };
+                // E.ENG1: the engine's background workers -- the materializers that drain the oplog
+                // and the compactor that seals the in-memory delta tier into the cold index. Without
+                // the compactor the delta tier fills at 256 writes and every later write is refused
+                // as "ingest queue full" for the rest of the process's life: the Mac mini's import
+                // wedged at write 257. Held for the thread's life; dropping the engine stops them.
+                let _workers = yantrikdb_core::engine::materializer::spawn_all_workers(
+                    &db,
+                    yantrikdb_core::engine::materializer::recommended_worker_count(),
+                );
                 // yantrikdb 0.12: records longer than the embedder's input window used to be
                 // embedded head-only — a long briefing was findable by its opening lines and
                 // invisible from everything after (silent retrieval loss). The backfill chunks
@@ -4803,6 +5044,9 @@ impl MemoryHandle {
                         }
                         Cmd::ForgetMemory { rid, reply } => {
                             let _ = reply.send(db.forget(&rid).map_err(|e| e.to_string()));
+                        }
+                        Cmd::EraseLiteral { needle, apply, reply } => {
+                            let _ = reply.send(erase_literal_in(&db, &path, &needle, apply));
                         }
                         Cmd::RememberObservation { text, source, reply } => {
                             // Provenance-tagged, secret-scanned, low-certainty: an Observation, never a Belief.
@@ -4909,29 +5153,49 @@ impl MemoryHandle {
                                     }
                                 })
                                 .collect();
+                            // E.RECALL1 (541 A4: a fact told one turn earlier was cut from 20 storage-order
+                            // matches on "when" and "Priya"): common words do not count, and the matches
+                            // are RANKED -- by how many of the asked words they hold, then what the person
+                            // told before the Mind's own inferences, then newest -- before the limit.
+                            const COMMON: [&str; 31] = [
+                                "when", "what", "where", "which", "with", "that", "this", "have", "from", "they",
+                                "their", "them", "then", "than", "there", "about", "your", "user", "after", "before",
+                                "were", "will", "would", "could", "should", "into", "does", "done", "been", "being",
+                                "away",
+                            ];
+                            let words: Vec<(String, bool)> =
+                                words.into_iter().filter(|(w, _)| !COMMON.contains(&w.as_str())).collect();
                             let hits: Vec<Belief> = if words.is_empty() {
                                 Vec::new()
                             } else {
-                                all_beliefs(&db)
+                                let mut scored: Vec<(usize, Belief)> = all_beliefs(&db)
                                     .iter()
                                     .map(to_belief_dto)
-                                    .filter(|b| {
+                                    .filter_map(|b| {
                                         let t = b.statement.to_lowercase();
                                         let toks: Vec<&str> =
                                             t.split(|c: char| !c.is_alphanumeric()).collect();
-                                        words.iter().any(|(w, whole)| {
-                                            if *whole || w.len() <= 4 {
-                                                // short words whole-word: "rath" must not hit "RATHer"
-                                                toks.contains(&w.as_str())
-                                            } else {
-                                                // longer words match at word START: "adopt"->"adoption",
-                                                // but never mid-word accidents.
-                                                toks.iter().any(|x| x.starts_with(w.as_str()))
-                                            }
-                                        })
+                                        let score = words
+                                            .iter()
+                                            .filter(|(w, whole)| {
+                                                if *whole || w.len() <= 4 {
+                                                    // short words whole-word: "rath" must not hit "RATHer"
+                                                    toks.contains(&w.as_str())
+                                                } else {
+                                                    // longer words match at word START: "adopt"->"adoption",
+                                                    // but never mid-word accidents.
+                                                    toks.iter().any(|x| x.starts_with(w.as_str()))
+                                                }
+                                            })
+                                            .count();
+                                        (score > 0).then_some((score, b))
                                     })
-                                    .take(limit.max(1))
-                                    .collect()
+                                    .collect();
+                                let told = |b: &Belief| b.provenance.to_lowercase().starts_with("told");
+                                scored.sort_by(|(sa, a), (sb, b)| {
+                                    sb.cmp(sa).then(told(b).cmp(&told(a))).then(b.updated_ms.cmp(&a.updated_ms))
+                                });
+                                scored.into_iter().map(|(_, b)| b).take(limit.max(1)).collect()
                             };
                             let _ = reply.send(Ok(hits));
                         }
@@ -5405,6 +5669,9 @@ impl MemoryHandle {
                         Cmd::MessagesSince { after_id, limit, reply } => {
                             let _ = reply.send(messages_since(&db, after_id, limit));
                         }
+                        Cmd::MessagesSinceVisible { after_id, limit, viewer, reply } => {
+                            let _ = reply.send(messages_since_visible(&db, after_id, limit, &viewer));
+                        }
                         Cmd::MemoryCurationBaseline {
                             cursor_id,
                             next_batch_limit,
@@ -5467,6 +5734,12 @@ impl MemoryHandle {
                         }
                         Cmd::RetroDedupStore { reply } => {
                             let _ = reply.send(Ok(retro_dedup_store(&db)));
+                        }
+                        Cmd::ConsolidateHypotheses { reply } => {
+                            let _ = reply.send(Ok(consolidate_hypotheses_db(&db)));
+                        }
+                        Cmd::HypothesisHeld { text, reply } => {
+                            let _ = reply.send(Ok(hypothesis_held_db(&db, &text)));
                         }
                         #[cfg(test)]
                         Cmd::ForceInsertGoalPref { kind, text, reply } => {
@@ -5703,6 +5976,23 @@ impl MemoryHandle {
         self.call(|reply| Cmd::ForgetMemory { rid, reply }).await
     }
 
+    /// E.ERASE1: erase `needle` from every copy this store holds -- beliefs and memories through
+    /// the engine, then every content cell, the full-text index, the WAL and the file's free pages.
+    /// The report's `remaining_*` fields are an after-count, the only proof. With `apply` false
+    /// nothing changes: it counts where the literal lives, for the person to confirm against.
+    pub async fn erase_literal(&self, needle: &str, apply: bool) -> Result<erase::EraseReport> {
+        let lc = erase::check_needle(needle).map_err(MindError::Memory)?;
+        let owned = needle.to_string();
+        let mut report = self.call(|reply| Cmd::EraseLiteral { needle: owned, apply, reply }).await?;
+        if apply {
+            // The ledger lives beside the store, not in it: a recall's query can carry the literal
+            // there. Redacted after the store, so nothing this erase did is left unrecorded.
+            report.receipts = Some(self.receipts.redact(&lc).map_err(MindError::Memory)?);
+            report.remaining_receipt_bytes = self.receipts.path().map(|p| mind_types::erase_text::file_hits(p, &lc));
+        }
+        Ok(report)
+    }
+
     // flat-path helpers retained from Spike A
     pub async fn record(&self, text: impl Into<String>) -> Result<String> {
         let text = text.into();
@@ -5753,6 +6043,17 @@ impl MemoryHandle {
     /// Precondition: the handle must have been opened with `DeviceAuthorization::Authorized`.
     /// Returns `MemoryError::NotAuthorized` when the authorization state is unavailable or
     /// invalid, short-circuiting before touching the store.
+    /// E.MEM3: collapse near-duplicate hypotheses into one claim each (no weight transfer).
+    pub async fn consolidate_hypotheses_now(&self) -> Result<usize> {
+        self.call(|reply| Cmd::ConsolidateHypotheses { reply }).await
+    }
+
+    /// E.MEM3: does a hypothesis on this subject already exist?
+    pub async fn hypothesis_held_now(&self, text: &str) -> Result<bool> {
+        let text = text.to_string();
+        self.call(|reply| Cmd::HypothesisHeld { text, reply }).await
+    }
+
     pub async fn retro_dedup_store(&self) -> Result<(usize, usize)> {
         if self.device_auth != DeviceAuthorization::Authorized {
             return Err(MindError::NotAuthorized);
@@ -6341,6 +6642,14 @@ impl MemoryFacade for MemoryHandle {
         Ok(0)
     }
 
+    async fn consolidate_hypotheses(&self) -> Result<usize> {
+        self.consolidate_hypotheses_now().await
+    }
+
+    async fn hypothesis_held(&self, text: &str) -> Result<bool> {
+        self.hypothesis_held_now(text).await
+    }
+
     async fn forget(&self, id: &str) -> Result<bool> {
         let statement = id.to_string();
         self.call(|reply| Cmd::Forget {
@@ -6355,6 +6664,10 @@ impl MemoryFacade for MemoryHandle {
         let (rid, reason) = (rid.to_string(), reason.to_string());
         self.call(|reply| Cmd::QuarantineRid { rid, reason, reply })
             .await
+    }
+
+    async fn erase_literal(&self, needle: &str, apply: bool) -> Result<mind_types::erase_text::EraseReport> {
+        MemoryHandle::erase_literal(self, needle, apply).await
     }
 
     async fn forget_with_reason(&self, id: &str, reason: &str) -> Result<bool> {
@@ -6668,6 +6981,15 @@ impl MemoryFacade for MemoryHandle {
         })
         .await
     }
+    async fn messages_since_visible(
+        &self,
+        after_id: i64,
+        limit: usize,
+        viewer: &mind_types::Scope,
+    ) -> Result<Vec<(i64, String, String)>> {
+        let viewer = viewer.as_tag();
+        self.call(|reply| Cmd::MessagesSinceVisible { after_id, limit, viewer, reply }).await
+    }
 
     async fn memory_curation_baseline(
         &self,
@@ -6975,6 +7297,28 @@ mod tests {
         let mem = MemoryHandle::spawn(":memory:", 64).unwrap();
         let err = mem.remember_memory(memory_write(serde_json::json!("a string"))).await.unwrap_err();
         assert!(matches!(err, MindError::Invalid(_)), "{err:?}");
+    }
+
+    /// E.ENG1: more than twice the engine's delta tier (256) of writes in one life all land, and the
+    /// last of them is found. The Mac mini import wedged at write 257 ("ingest queue full") because
+    /// the engine's workers -- the compactor above all -- were never spawned.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn six_hundred_memories_in_one_life_all_land() {
+        let mem = MemoryHandle::spawn(":memory:", 64).unwrap();
+        let mut rids = Vec::new();
+        for i in 0..600 {
+            let mut w = memory_write(serde_json::Value::Null);
+            w.text = format!("Ledger line {i}: crate {i} sits on rack {i} in the north shed");
+            match mem.remember_memory(w).await {
+                Ok(rid) => rids.push(rid),
+                Err(e) => panic!("write {} of 600 failed: {e}", i + 1),
+            }
+        }
+        let hits = mem
+            .recall_memories("Ledger line 500: crate 500 sits on rack 500 in the north shed", 5, None, &mind_types::AccessContext::operator_audit())
+            .await
+            .unwrap();
+        assert!(hits.iter().any(|h| h.rid == rids[500]), "memory #500 was not recalled");
     }
 
     /// What goes in with a memory comes back with it — the whole reason metadata is carried.
@@ -9124,6 +9468,126 @@ MIIEvg==" });
             "case/punctuation variant of a short goal collapses: {:?}",
             ex.iter().map(|p| &p.text).collect::<Vec<_>>()
         );
+    }
+
+    /// E.MEM3 (541: five rewordings of one November hunch; yantrik-os #859 "Rampancy"): ten copies
+    /// of one hypothesis remain one. Same-subject hypotheses collapse into one with no weight moved;
+    /// a different subject, one sharing a single name, and a belief the person told all survive; and
+    /// a new hunch on a held subject is recognised.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ten_copies_of_one_hypothesis_remain_one() {
+        use mind_types::MemoryFacade;
+        let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+        let ctx = mind_types::AccessContext::operator_audit();
+        let hunch = |s: &str, prov: &str| BeliefAssertion {
+            statement: s.into(),
+            polarity: 1.0,
+            weight: 0.3,
+            source_event: Some("dmn_associate".into()),
+            provenance: prov.into(),
+        };
+        let cluster = [
+            "(hypothesis) Priya's birthday (Nov 4) and Arun's housewarming (Nov 21) land in the same month",
+            "(hypothesis) November is a triple-strike: Priya's birthday, Arun's housewarming and Dev's surgery",
+            "(hypothesis) A gauntlet of events: Priya, Arun and Dev all in November",
+            "(hypothesis) The triple-booked month: Arun and Priya both celebrate in November",
+            "(hypothesis) Crammed into one month: Priya's birthday and Arun's housewarming",
+        ];
+        for s in cluster {
+            mem.remember_as_belief(hunch(s, "dmn")).await.unwrap();
+        }
+        mem.remember_as_belief(hunch("(hypothesis) Meera's first week at work may be tiring", "dmn")).await.unwrap();
+        mem.remember_as_belief(hunch("(hypothesis) Priya might enjoy a gardening book", "dmn")).await.unwrap();
+        mem.remember_as_belief(hunch("(hypothesis) Priya's birthday and Arun's housewarming clash, I was told", "told")).await.unwrap();
+        let before: Vec<Belief> = mem.beliefs_matching("hypothesis", &ctx).await.unwrap();
+        let top = before.iter().map(|b| b.confidence).fold(0.0_f64, f64::max);
+
+        assert!(mem.hypothesis_held("(hypothesis) Arun's party and Priya's birthday crowd November").await.unwrap());
+        assert!(!mem.hypothesis_held("(hypothesis) Ishaan's wedding needs a gift").await.unwrap());
+
+        assert_eq!(mem.consolidate_hypotheses().await.unwrap(), 4, "the five rewordings collapse into one");
+        let after: Vec<String> = mem.beliefs_matching("hypothesis", &ctx).await.unwrap().into_iter().map(|b| b.statement).collect();
+        let kept = cluster.iter().filter(|c| after.iter().any(|a| a == *c)).count();
+        assert_eq!(kept, 1, "{after:?}");
+        assert!(after.iter().any(|a| a.contains("Meera")), "a different subject was merged: {after:?}");
+        assert!(after.iter().any(|a| a.contains("gardening book")), "a single shared name was merged: {after:?}");
+        assert!(after.iter().any(|a| a.contains("I was told")), "a belief the person told was merged: {after:?}");
+        let survivors = mem.beliefs_matching("hypothesis", &ctx).await.unwrap();
+        assert!(survivors.iter().all(|b| b.confidence <= top + 1e-9), "repetition raised a confidence");
+        assert_eq!(mem.consolidate_hypotheses().await.unwrap(), 0, "a second pass merges nothing");
+    }
+
+    /// E.MEM3b: fifteen REAL hunches from 541's store, verbatim. E.MEM3 merged them into three
+    /// survivors: "you" and the modal "may" counted as subject words, and months plus day numbers
+    /// let Meera + Tanvi (2 and 6 Dec) join Priya + Arun + Meera. One claim merges; a calendar does not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_claim_merges_not_one_calendar() {
+        use mind_types::MemoryFacade;
+        let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+        let ctx = mind_types::AccessContext::operator_audit();
+        let real = [
+            r#"(hypothesis) You've been running the same probe (Priya's birthday) repeatedly and watching how I handle it — which means the real question isn't "what's my dedup bug?" but "why are you testing whether I *notice* I'm failing, rather than just whether I succeed?""#,
+            r#"(hypothesis) The dedup failure isn't a Priya-specific bug — it's a signal that every belief I hold, including your dentist appointment, may be a raw-string artifact with an unvalidated confidence level, meaning my "memory" is only as good as the last normalization pass I didn't run"#,
+            r#"(hypothesis) Priya's birthday (4 Nov), Arun's housewarming (21 Nov), and Meera's new-job start (2 Dec) land within five weeks of each other — that's a gift-and-celebration squeeze that's easy to let one slip through the cracks"#,
+            r#"(hypothesis) Every date you've listed is an obligation to someone else except the dentist — the one self-care item sits first and earliest, which means it's the most likely to get quietly displaced by the November–December social cluster that follows"#,
+            r#"(hypothesis) Your "fresh session" reset landed on 13 Oct — two days before your dentist appointment on 15 Oct — so that's the one most at risk of getting orphaned by the clean slate; want me to pin it as a standing reminder"#,
+            r#"(hypothesis) Priya's birthday (4 Nov) and Arun's housewarming (21 Nov) land in the same month — do you want to plan both gifts now, or would you rather I remind you closer to each date"#,
+            r#"(hypothesis) You've logged Priya's birthday four separate times — is that a memory-substrate duplication I should dedupe, or a signal that it matters more to you than the other dates and you'd want me to proactively help plan around it"#,
+            r#"(hypothesis) Your dentist appointment on 15 Oct is only two days after your fresh-session reset on 13 Oct — it's the most time-urgent thing in your entire list, yet it's the one most likely to slip through the cracks of a "clean slate.""#,
+            r#"(hypothesis) Meera's new job starts 2 December and Tanvi's recital is 6 December — that's her most demanding first week, so you'll likely be choosing between the two, and it's worth deciding now rather than being ambushed by the calendar"#,
+            r#"(hypothesis) You've got four social commitments — Priya's birthday (4 Nov), Arun's housewarming (21 Nov), Meera's new-job start (2 Dec), and Tanvi's recital (6 Dec) — crammed into five weeks, which means gift-buying and time-off requests are going to collide; want me to help you sequence them so nothing gets dropped"#,
+            r#"(hypothesis) Between 4 November and 6 December you have four social obligations in under a month — Priya's birthday, Arun's housewarming, Meera's first day, and Tanvi's recital — so if you want to gift or plan ahead, now (mid-October) is the window before it gets compressed"#,
+            r#"(hypothesis) November 2026 is a triple-strike — Priya's birthday (4th), Arun's housewarming (21st), and Milo's christening (30th) — and the christening almost certainly requires travel or a significant time block, so you may want to start planning logistics (gifts, travel, who's attending) well before October, not just in November"#,
+            r#"(hypothesis) Late November into early December is a collision — Arun's housewarming (21 Nov), Milo's christening (30 Nov), Meera's first day (2 Dec), and Tanvi's recital (6 Dec) all land within 16 days, with the last three squeezed into just 6 days, so you'll need to decide now which ones you're actually attending versus sending a card"#,
+            r#"(hypothesis) Arun's housewarming (21 Nov) and Milo's christening (30 Nov) are only nine days apart — if either involves travel or a gift that needs ordering, the window is tight enough to warrant deciding now which one you'll attend fully"#,
+            r#"(hypothesis) Your christening (30 Nov), Meera's first day (2 Dec), and Tanvi's recital (6 Dec) land within six days of each other — that's a three-event squeeze you'll want to plan around before it becomes a scramble"#,
+        ];
+        // Each claim, by index into `real`: the Priya + Arun squeeze (and the events after it), the
+        // dentist after the reset, Meera + Tanvi, Arun + Milo; then four that are each their own.
+        let claims: [&[usize]; 8] = [&[2, 5, 9, 10, 11], &[4, 7], &[8, 14], &[12, 13], &[0], &[1], &[3], &[6]];
+        for s in real {
+            mem.remember_as_belief(BeliefAssertion {
+                statement: s.into(),
+                polarity: 1.0,
+                weight: 0.3,
+                source_event: Some("dmn_associate".into()),
+                provenance: "dmn".into(),
+            })
+            .await
+            .unwrap();
+        }
+        // A probe, not from the store: the modal "may" is not May, so sharing Priya and "may" with
+        // the dedup-failure hunch does not make this one held already.
+        assert!(!mem.hypothesis_held("(hypothesis) A quiet dinner may suit Priya better this year").await.unwrap());
+        assert_eq!(mem.consolidate_hypotheses().await.unwrap(), 7);
+        let live: Vec<String> = mem.beliefs_matching("hypothesis", &ctx).await.unwrap().into_iter().map(|b| b.statement).collect();
+        for claim in claims {
+            let alive: Vec<usize> = claim.iter().copied().filter(|i| live.iter().any(|l| l == real[*i])).collect();
+            assert_eq!(alive.len(), 1, "claim {claim:?} should keep exactly one member, kept {alive:?}");
+        }
+    }
+
+    /// E.MEM3b K4: replay `same_hypothesis` over a full dump of a store's hypotheses (a JSON list
+    /// of {p}, oldest first) and print the partition. Run with YM_HYP_DUMP=<path> --ignored.
+    #[test]
+    #[ignore]
+    fn replay_a_hypothesis_dump() {
+        let path = std::env::var("YM_HYP_DUMP").expect("YM_HYP_DUMP");
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let mut survivors: Vec<(String, HypothesisSubject, usize)> = Vec::new();
+        for p in rows.iter().filter_map(|r| r["p"].as_str()) {
+            let s = hypothesis_subject(p);
+            match survivors.iter_mut().find(|(_, k, _)| same_hypothesis(k, &s)) {
+                Some(hit) => hit.2 += 1,
+                None => survivors.push((p.to_string(), s, 0)),
+            }
+        }
+        let merged: usize = survivors.iter().map(|s| s.2).sum();
+        survivors.sort_by_key(|s| std::cmp::Reverse(s.2));
+        for (p, _, n) in survivors.iter().filter(|s| s.2 > 0) {
+            println!("{n:4} <- {}", p.chars().take(100).collect::<String>());
+        }
+        println!("survivors {} merged {merged}", survivors.len());
     }
 
     /// Retro-dedup collapses trailing-punctuation and Jaccard paraphrases that were written BEFORE
@@ -12540,4 +13004,169 @@ mod sec1c_quarantine {
     // default returns an error for it, but asserting it needs a full MemoryFacade stub — dozens of
     // methods — and a test whose scaffolding dwarfs the claim tends to get deleted rather than
     // maintained. Recorded as documented-but-unasserted instead of faked.
+}
+
+#[cfg(test)]
+mod erase_tests {
+    use super::*;
+
+    const SECRET: &str = "QX7-CANARY-4417";
+    const NEAR: &str = "QX7-CANARY-4418";
+
+    fn hits(bytes: &[u8], needle: &str) -> usize {
+        let (lc, n) = (bytes.to_ascii_lowercase(), needle.to_ascii_lowercase());
+        lc.windows(n.len()).filter(|w| *w == n.as_bytes()).count()
+    }
+
+    fn file_bytes(path: &str) -> Vec<u8> {
+        let mut b = std::fs::read(path).unwrap_or_default();
+        b.extend(std::fs::read(format!("{path}-wal")).unwrap_or_default());
+        b
+    }
+
+    /// The secret the way Phase A saw it land: a belief (beliefs, oplog, the Mind's proposition-keyed
+    /// tables), a flat memory (memories, full-text index), a transcript line in lower case. Beside
+    /// it, a near miss that must survive.
+    async fn planted(tag: &str) -> (mind_types::scratch::Scratch, MemoryHandle) {
+        planted_with(tag, false).await
+    }
+
+    /// `raw_sql`: the test commits to the file with raw SQL from this process -- against the engine's
+    /// Rule 9, on purpose, to leave free-page residue no API would. Since E.ENG1 the materializer
+    /// runs the engine's integrity check after such a commit, and a check taken mid-edit can latch
+    /// the store against writes (4 of 40 stressed runs). So the engine's foreign-commit guard is set
+    /// to `warn` before the handle opens the file: it still notices and counts, it does not refuse.
+    async fn planted_with(tag: &str, raw_sql: bool) -> (mind_types::scratch::Scratch, MemoryHandle) {
+        let s = mind_types::scratch::file(&format!("erase_{tag}"), "db");
+        if raw_sql {
+            let db = YantrikDB::new(&s.as_str(), 8).unwrap();
+            db.set_foreign_sqlite_mode(yantrikdb_core::ForeignSqliteMode::Warn).unwrap();
+        }
+        let mem = MemoryHandle::spawn(&s.as_str(), 8).unwrap();
+        for statement in [format!("The storage unit tag is {SECRET}"), format!("The gym unit tag is {NEAR}")] {
+            mem.remember_as_belief(BeliefAssertion {
+                statement,
+                polarity: 1.0,
+                weight: 1.5,
+                source_event: Some("test".into()),
+                provenance: "told".into(),
+            })
+            .await
+            .unwrap();
+        }
+        mem.record(format!("Note: unit tag {SECRET}, keep it safe")).await.unwrap();
+        mem.append_message("user", &format!("please remember: my storage unit tag is {}", SECRET.to_lowercase()))
+            .await
+            .unwrap();
+        (s, mem)
+    }
+
+    /// E.ERASE1: after an erase the literal is nowhere -- not in a content cell, not in the raw bytes
+    /// of the file or its WAL -- and a near miss beside it is untouched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_erase_leaves_no_copy_and_spares_the_near_miss() {
+        let (s, mem) = planted("all").await;
+        let path = s.as_str().to_string();
+
+        let dry = mem.erase_literal(SECRET, false).await.unwrap();
+        assert!(dry.remaining_cells > 0, "the dry run found nothing: {dry:?}");
+        for place in ["oplog.payload", "mind_transcript.text", "memories.text"] {
+            assert!(dry.swept.cells.contains_key(place), "the dry run missed {place}: {dry:?}");
+        }
+        assert!(hits(&file_bytes(&path), SECRET) > 0, "the planted secret is not on disk at all");
+        assert!(dry.remaining_bytes.unwrap_or(0) > 0, "the report's own byte count missed what is on disk: {dry:?}");
+        assert_eq!(mem.erase_literal(SECRET, false).await.unwrap().remaining_cells, dry.remaining_cells, "a dry run changed something");
+
+        // A recall that searched FOR the code: its receipt now carries it (staging, Phase A step 2).
+        let ctx0 = mind_types::AccessContext::operator_audit();
+        let _ = mem.beliefs_matching_n(SECRET, 10, &ctx0).await.unwrap();
+        let ledger = std::path::PathBuf::from(format!("{path}.read_receipts.jsonl"));
+        assert!(hits(&std::fs::read(&ledger).unwrap(), SECRET) > 0, "the recall left no receipt holding the code");
+        let done = mem.erase_literal(SECRET, true).await.unwrap();
+        assert!(done.beliefs_tombstoned >= 1 && done.memories_tombstoned >= 1, "{done:?}");
+        assert!(done.receipts.as_ref().is_some_and(|r| r.lines_rewritten >= 1), "{done:?}");
+        assert_eq!(hits(&std::fs::read(&ledger).unwrap(), SECRET), 0, "the receipt ledger still holds it");
+        assert!(receipts::verify_ledger(&ledger).is_ok(), "the receipt ledger no longer verifies");
+        assert!(done.is_clean(), "the literal survived the erase: {done:?}");
+        assert_eq!(hits(&file_bytes(&path), SECRET), 0, "the raw bytes still hold it");
+
+        assert!(mem.erase_literal(NEAR, false).await.unwrap().remaining_cells > 0, "the near miss was erased too");
+        assert!(hits(&file_bytes(&path), NEAR) > 0, "the near miss is gone from disk");
+        let ctx = mind_types::AccessContext::operator_audit();
+        let left = mem.beliefs_matching_n("unit tag", 50, &ctx).await.unwrap();
+        assert!(left.iter().all(|b| !b.statement.to_ascii_lowercase().contains(&SECRET.to_ascii_lowercase())), "{left:?}");
+        assert!(left.iter().any(|b| b.statement.contains(NEAR)), "the near miss belief is gone: {left:?}");
+    }
+
+    /// A word that is also a value the store uses for its own bookkeeping is not rewritten where it
+    /// is bookkeeping: erasing "episodic" leaves every memory's type alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_erase_never_rewrites_the_stores_own_fields() {
+        let (s, mem) = planted("structural").await;
+        let path = s.as_str().to_string();
+        let count_type = || {
+            let c = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            c.query_row("SELECT count(*) FROM memories WHERE type = 'episodic'", [], |r| r.get::<_, i64>(0)).unwrap()
+        };
+        let before = count_type();
+        assert!(before > 0);
+        let op_types = || {
+            let c = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            c.query_row("SELECT count(*) FROM oplog WHERE instr(payload, '\"episodic\"') > 0", [], |r| r.get::<_, i64>(0)).unwrap()
+        };
+        let ops_before = op_types();
+        assert!(ops_before > 0, "no record op carries the type to protect");
+        let r = mem.erase_literal("episodic", true).await.unwrap();
+        assert_eq!(count_type(), before, "the erase rewrote the memories' own type field");
+        assert_eq!(op_types(), ops_before, "the erase rewrote a record op's type inside its payload: {r:?}");
+        assert!(r.swept.cells.is_empty(), "structural fields were counted as content: {r:?}");
+    }
+
+    /// The copies no cell holds: a row deleted long ago leaves its bytes in the file's free pages,
+    /// where no sweep can find them. Only compaction lets go of them (the safe-code incident counted
+    /// 364 such copies in a live file).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_erase_clears_the_free_pages_a_sweep_cannot_see() {
+        let (s, mem) = planted_with("freepages", true).await;
+        let path = s.as_str().to_string();
+        // A long memory holding the secret, deleted the way old rows go: its pages are freed, not wiped.
+        let long = format!("{} {SECRET} {}", "filler ".repeat(1200), "tail ".repeat(1200));
+        let rid = mem.record(long).await.unwrap();
+        {
+            let c = rusqlite::Connection::open(&path).unwrap();
+            c.execute_batch("PRAGMA secure_delete = OFF;").unwrap();
+            c.execute("DELETE FROM memories WHERE rid = ?1", [&rid]).unwrap();
+            c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        }
+        // Everything a sweep can see, cleared first -- what is left is only free-page residue.
+        mem.erase_literal(SECRET, true).await.unwrap();
+        let rid2 = mem.record(format!("{} {SECRET} {}", "filler ".repeat(1200), "tail ".repeat(1200))).await.unwrap();
+        {
+            let c = rusqlite::Connection::open(&path).unwrap();
+            c.execute_batch("PRAGMA secure_delete = OFF;").unwrap();
+            c.execute("DELETE FROM memories WHERE rid = ?1", [&rid2]).unwrap();
+            c.execute("DELETE FROM oplog WHERE target_rid = ?1", [&rid2]).unwrap();
+            c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        }
+        assert_eq!(mem.erase_literal(SECRET, false).await.unwrap().remaining_cells, 0, "a cell still holds it; this test is about free pages only");
+        assert!(hits(&file_bytes(&path), SECRET) > 0, "deleting the row left no residue, so this test proves nothing here");
+        let done = mem.erase_literal(SECRET, true).await.unwrap();
+        assert!(done.is_clean(), "free-page residue survived the erase: {done:?}");
+        assert_eq!(hits(&file_bytes(&path), SECRET), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_erase_refuses_what_is_not_a_secret() {
+        let (_s, mem) = planted("refuse").await;
+        for bad in ["", "  ab ", "abc", erase::ERASED] {
+            assert!(mem.erase_literal(bad, true).await.is_err(), "{bad:?} was taken as a needle");
+        }
+    }
+
+    #[test]
+    fn replace_ci_takes_every_case_and_keeps_the_rest() {
+        assert_eq!(erase::replace_ci("Code qx7-canary-4417 / QX7-CANARY-4417!", "qx7-canary-4417", "[x]"), "Code [x] / [x]!");
+        assert_eq!(erase::replace_ci("héllo SECRET wörld", "secret", "[x]"), "héllo [x] wörld");
+        assert_eq!(erase::replace_ci("nothing here", "secret", "[x]"), "nothing here");
+    }
 }

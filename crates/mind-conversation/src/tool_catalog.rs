@@ -19,9 +19,11 @@ use std::collections::HashSet;
 pub(crate) const CORE_HEAD: &str = "CORE TOOLS (always available; use ONE per step):\n\
 - recall {query}: search your typed memory\n\
 - remember {text}: store a durable fact about the user/world (do this when they tell you something lasting)\n\
-- add_reminder {text, when}: mark a date/commitment for the future (a birthday, a deadline) so you ping them when due — 'when' like tomorrow / next week / in 3 days / July 23\n\
+- add_reminder {text, when}: set a reminder the person asked for — 'when' like tomorrow / next week / in 3 days / December 3 / 2026-12-03\n\
 - drop_reminder {words}: when they say to drop/cancel/stop tracking something, CLOSE it for real — this clears matching reminders, threads, watches, and planned items everywhere. Never just SAY something is dropped: call this, then report what it closed\n\
+- forget {what}: when they ask you to FORGET or DELETE something they told you (a code, a password, a private fact), ERASE that exact text from everywhere in your memory — it asks them to confirm first. 'what' is the secret ITSELF (the code, the password, the exact words), never a sentence about it; recall first if you need it. Never say something is forgotten unless this tool erased it\n\
 - now {}: the current date and time\n\
+- upcoming {days} or {period}: what's coming up in the next N days (default 7) -- calendar entries, people's key dates and open reminders, the full list. For 'this week', 'next week', 'last week', 'this weekend' or 'today' pass period (Monday to Sunday, past days included) -- never days, which only looks forward\n\
 - myself {}: your LIVE setup — providers, model lanes, keys present, mounted packs. ANY question about your own configuration is answered from THIS, never from memory: your memories about your own code are history, not state\n\
 MOST-RELEVANT TOOLS for this message (native — prefer these; do NOT build a skill for a task they cover):";
 
@@ -375,8 +377,15 @@ fn core_meta_schemas() -> Vec<Value> {
         arg_schema("remember", "store a durable fact about the user or the world", &[("text", true)]),
         arg_schema(
             "add_reminder",
-            "mark a date/commitment (birthday, deadline) so you follow up when it's due",
+            // E.SPINE1: E.REM1 changed the prose line and missed this one, the description a
+            // native tool-calling model reads.
+            "set a reminder the person asked for -- 'when' like tomorrow / in 3 days / December 3 / 2026-12-03",
             &[("text", true), ("when", true)],
+        ),
+        arg_schema(
+            "upcoming",
+            "what's coming up in the next N days (default 7): calendar entries, people's key dates and the open reminders -- the full list. For a calendar period -- period: this week / next week / last week / this weekend / today -- pass period instead of days: it covers Monday to Sunday, past days included, and names the dates",
+            &[("days", false), ("period", false)],
         ),
         arg_schema(
             "draft_email",
@@ -397,6 +406,11 @@ fn core_meta_schemas() -> Vec<Value> {
             "watch",
             "WATCH or LISTEN to a video/audio URL (YouTube, podcast, stream): reads published captions, hears it with the local speech model, and looks at sampled frames with the local vision model. Use this for ANY media link — never say you cannot watch video without calling it first",
             &[("url", true), ("question", false)],
+        ),
+        arg_schema(
+            "forget",
+            "when they ask you to FORGET or DELETE something they told you (a code, a password, a private fact): ERASE that exact text from everywhere in your memory. It asks them to confirm first. 'what' is the secret ITSELF (the code, the password, the exact words), never a sentence about it -- recall first if you need it. Never say something is forgotten unless this tool erased it",
+            &[("what", true)],
         ),
         arg_schema(
             "drop_reminder",
@@ -836,6 +850,13 @@ pub(crate) fn compact_recent(msgs: &[(String, String)]) -> String {
             // The user's own words are never abridged: they are the smallest slice and the most
             // load-bearing one.
             if role != "assistant" {
+                // E.PROMPT4 (561: ten copies of one 795-char Director brief, re-sent every step): an
+                // exact repeat of a LATER message says no word that one lacks -- said once, and that
+                // they repeated it.
+                let repeated = msgs[i + 1..].iter().any(|(r, t)| r == role && t.trim() == text.trim());
+                if repeated {
+                    return format!("{role}: (the same message as their later one, below)");
+                }
                 return format!("{role}: {text}");
             }
             let keep = if Some(i) == last_assistant {
@@ -1401,8 +1422,11 @@ mod tests {
             // price of that, and it is a bound on the always-present set rather than a licence for
             // the gate to leak.
             assert!(schemas.len() >= 7, "core+meta always present");
+            // 32 -> 33 (E.SPINE1): `upcoming` is always present so that "what's coming up" can be
+            // retrieved on demand instead of injected into every prompt. One permanent slot in
+            // exchange for an ambient block that changed every turn and invited tie-ins.
             assert!(
-                schemas.len() <= 32,
+                schemas.len() <= 33,
                 "schema set is gated, not the full catalog ({} tools)",
                 schemas.len()
             );
@@ -1557,6 +1581,25 @@ mod compaction_tests {
             "a long USER message must survive intact"
         );
         assert!(!out.contains("elided"), "nothing of the user's is elided");
+    }
+
+    /// E.PROMPT4 (561: ten copies of one 795-char Director brief): an exact repeat is said once --
+    /// the latest copy whole, the earlier ones one line each; anything different stays whole.
+    #[test]
+    fn a_repeated_identical_request_is_said_once() {
+        let brief = "Please keep going on Tumble. Build the next step of the game and show it.".to_string();
+        let u = |t: &str| ("user".to_string(), t.to_string());
+        let a = |t: &str| ("assistant".to_string(), t.to_string());
+        let msgs = vec![u(&brief), a("Step 1 done."), u(&brief), a("Step 2 done."), u(&format!(" {brief} "))];
+        let out = compact_recent(&msgs);
+        assert_eq!(out.matches(brief.as_str()).count(), 1, "{out}");
+        assert_eq!(out.matches("(the same message as their later one, below)").count(), 2, "{out}");
+        assert!(out.trim_end().ends_with(&format!("user:  {brief} ").trim_end().to_string()), "the latest copy is whole: {out}");
+        let changed = vec![u(&brief), a("ok"), u(&brief.replace("next", "last"))];
+        let out2 = compact_recent(&changed);
+        assert!(out2.contains(brief.as_str()) && out2.contains("the last step"), "a changed repeat collapsed: {out2}");
+        let prefix = vec![u("Please keep going"), a("ok"), u(&brief)];
+        assert!(compact_recent(&prefix).contains("user: Please keep going\n"), "a prefix is not a repeat");
     }
 
     #[test]

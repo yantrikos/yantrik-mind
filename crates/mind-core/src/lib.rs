@@ -16,12 +16,35 @@ pub mod first_run;
 /// The desktop channel: attaching to Yantrik OS as a harness.
 pub mod harness;
 mod loops;
+mod notice_sender;
 pub mod setup;
 pub mod provider_set;
 pub mod anthropic_gateway;
 pub mod telegram;
 pub mod wallet_setup;
 pub mod web;
+
+/// E.PRIV1b: the startup line for a Mind with no model on its own hardware. Since E.PRIV1 a
+/// private-grounded turn is never escalated: it goes to the cloud only when the person agreed to
+/// share with it (`YM_PRIVATE_PROVIDERS`), and is refused otherwise.
+pub fn no_local_lane_banner(provider: &str, cleared: bool) -> String {
+    let private = if cleared {
+        "private turns go to it: the person agreed to share with it (YM_PRIVATE_PROVIDERS)"
+    } else {
+        "private turns are refused until the person agrees to share with it (AI accounts) or sets up a private lane"
+    };
+    format!("brain: no local endpoint (YM_LOCAL_OLLAMA_URL unset) \u{2014} cloud provider '{provider}'; {private}")
+}
+
+/// E.CMD1b: what this binary can do that a Yantrik OS install checks for, as ONE marker string in
+/// its bytes. `package.sh` writes each word as a `<word>=1` line in the bundle's BUILD only when the
+/// binary carries it, and the OS's ISO build and `install-mind` read the binary too: a line written
+/// by a script for whatever binary sat in target/release could claim what the binary cannot do.
+/// - `agent_token`: hands each conversation's agent token to its desktop tools (E.TOKEN1).
+/// - `cmd_answer`: reads a command's answer with the bridge's own first line (yantrik-os #566, E.CMD1).
+/// It ends at `;`: a Rust string has no terminator in the binary, so whatever bytes follow it would
+/// otherwise read as more words to a `grep -a -o`.
+pub const CAPABILITIES: &str = "ym-capabilities: agent_token cmd_answer;";
 
 /// The full source commit this binary was compiled from, stamped by the deploy pipeline via
 /// `YM_BUILD_COMMIT` at build time. `option_env!` makes the env var part of this crate's compile
@@ -31,6 +54,31 @@ pub mod web;
 /// than guessing; the deploy gate treats anything but an exact SHA match as a refusal.
 pub fn build_commit() -> &'static str {
     option_env!("YM_BUILD_COMMIT").unwrap_or("unstamped")
+}
+
+#[cfg(test)]
+mod capability_tests {
+    #[test]
+    fn the_marker_names_each_capability_as_a_whole_word() {
+        let body = super::CAPABILITIES.strip_prefix("ym-capabilities: ").expect("the prefix the OS greps for");
+        let words: Vec<&str> = body.strip_suffix(';').expect("ends at ;").split(' ').collect();
+        for want in ["agent_token", "cmd_answer"] {
+            assert!(words.contains(&want), "{want} missing from {:?}", super::CAPABILITIES);
+        }
+        assert!(super::CAPABILITIES.chars().all(|c| c.is_ascii_lowercase() || c == '_' || c == ' ' || c == ':' || c == '-' || c == ';'), "package.sh greps [a-z_ ] up to the ;");
+    }
+
+    /// package.sh derives BUILD's capability lines from the packaged binary's bytes, and never
+    /// writes one itself.
+    #[test]
+    fn package_sh_reads_the_capabilities_from_the_binary() {
+        let sh = include_str!("../../../deploy/yantrik-os/package.sh");
+        assert!(sh.contains("grep -a -o 'ym-capabilities: [a-z_ ]*;'"), "package.sh must read the marker, to its `;`, from the binary");
+        assert!(!sh.contains("ym-capabilities: [a-z_ ]*;' \"$ROOT/bin/yantrik-mind\" | head"), "no head after grep: under pipefail a SIGPIPE fails a binary that has the marker");
+        for literal in ["agent_token=1", "cmd_answer=1"] {
+            assert!(!sh.lines().any(|l| l.trim() == literal), "package.sh writes {literal} itself");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -414,6 +462,10 @@ pub async fn handle_line_as(
     }
     // plain chat turn — attributed to the speaker (group-chat read-isolation)
     // `turn`, not `handle_turn_as`: one seam decides which loop runs, for every channel.
+    // E.SLASH2 (VM 541): a "/command" no console command claimed goes on as it was sent. Its ":"
+    // rewrite reached the model as a message -- the desktop's New chat ("/new") became a 158 s turn
+    // that remembered ":new" three times -- while the engine answers "/new" itself, by code.
+    let t = if raw.starts_with('/') { raw } else { t };
     match conv.turn(t, identity).await {
         Ok(r) => Outcome::Said(r),
         Err(e) => Outcome::Said(format!("(error: {e})")),
@@ -553,10 +605,182 @@ pub fn mind_name_from(get: &dyn Fn(&str) -> Option<String>, chosen_at_setup: Opt
         .unwrap_or_else(|| mind_types::LEGACY_MIND_NAME.to_string())
 }
 
+/// E.EGRESS5 (the ninth pass, f): the research sub-agent's persona -- it knows nothing about the
+/// person, so nothing about them can reach the searches and fetches it writes.
+pub(crate) const RESEARCHER_PERSONA: &str = "You are a research assistant. You find and read public sources on the web and report what they say, with their addresses. You know nothing about the person who asked, and you never guess at them.";
+
 /// The persona this Mind runs with: its name (`mind_name_from`) and its person (`YM_OPERATOR`).
 fn engine_persona(get: &dyn Fn(&str) -> Option<String>, chosen_at_setup: Option<String>) -> String {
     let operator = get("YM_OPERATOR").unwrap_or_default();
     mind_types::persona(&mind_name_from(get, chosen_at_setup), &operator)
+}
+
+/// E.THIN2 (Pranab, 14 Oct, after E.THIN1-M): the thin desktop path is the default for a Mind the
+/// desktop launched -- `YANTRIK_MIND_RUN`, which only the Yantrik OS unit sets. A Mind run any other
+/// way (the family's production service) is unchanged. `YM_THIN_DESKTOP=1` or `=0` decides outright.
+pub fn thin_desktop_from(get: &dyn Fn(&str) -> Option<String>) -> bool {
+    match get("YM_THIN_DESKTOP").as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => get("YANTRIK_MIND_RUN").is_some_and(|v| !v.trim().is_empty()),
+    }
+}
+
+/// E.SIGTERM1 (OS PR #1076): a SIGTERM ends this process at once. With `PrivatePIDs=yes` on its unit
+/// the Mind is PID 1, and the kernel drops a signal PID 1 has no handler for: on the OS's systemd, a
+/// stop took 30 s. Status 0, not 143: systemd counts a death BY SIGTERM as clean but an exit with 143
+/// as a failure, which left the unit `failed` after every stop (542, 3d8303c). Call it on a runtime.
+#[cfg(unix)]
+pub fn exit_on_sigterm() -> std::io::Result<()> {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::spawn(async move {
+        term.recv().await;
+        eprintln!("[mind] SIGTERM: exiting");
+        std::process::exit(0);
+    });
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod sigterm_tests {
+    /// A real signal to a real process: this test binary again, as the child.
+    #[test]
+    fn a_sigterm_ends_the_process_cleanly() {
+        use std::io::BufRead;
+        if std::env::var_os("YM_SIGTERM_CHILD").is_some() {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                super::exit_on_sigterm().unwrap();
+                println!("ready");
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            });
+            panic!("still running thirty seconds after the parent's signal");
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "sigterm_tests::a_sigterm_ends_the_process_cleanly", "--nocapture"])
+            .env("YM_SIGTERM_CHILD", "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let out = std::io::BufReader::new(child.stdout.take().unwrap());
+        assert!(out.lines().map_while(Result::ok).any(|l| l.contains("ready")), "the child never got ready");
+        let sent = std::process::Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap();
+        assert!(sent.success());
+        let started = std::time::Instant::now();
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(0), "not a status systemd reads as clean: {status:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+    }
+}
+
+/// E.DONE1: the completion check runs with the thin desktop path; `YM_COMPLETION_CHECK=off` (or `0`)
+/// turns it off, so the battery can run with and without it.
+pub fn completion_check_from(get: &dyn Fn(&str) -> Option<String>) -> bool {
+    let off = matches!(get("YM_COMPLETION_CHECK").as_deref().map(str::trim), Some("off" | "0"));
+    !off && thin_desktop_from(get)
+}
+
+/// E.PACE2 / E.PACE2b (Pranab, 14 Oct, after the A/B on 541): the effort compose asks for when the
+/// person picked none. A non-blank `YM_COMPOSE_EFFORT` decides (`default` keeps the model's own);
+/// otherwise a Mind the desktop launched (`YANTRIK_MIND_RUN`, as E.THIN2) composes at "easy", and
+/// any other Mind keeps the model's default.
+pub fn compose_effort_from(get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    match get("YM_COMPOSE_EFFORT").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+        Some(v) if v == "default" => None,
+        Some(v) => Some(v),
+        None => get("YANTRIK_MIND_RUN")
+            .is_some_and(|v| !v.trim().is_empty())
+            .then(|| "easy".to_string()),
+    }
+}
+
+/// E.SPINE1: the ambient upcoming blocks -- on unless `YM_AMBIENT_UPCOMING=0`.
+pub fn ambient_upcoming_from(get: &dyn Fn(&str) -> Option<String>) -> bool {
+    get("YM_AMBIENT_UPCOMING").is_none_or(|v| v.trim() != "0")
+}
+
+/// E.PREFIX1b: one native schema block for every turn -- `YM_STABLE_SCHEMAS=1`; off otherwise.
+pub fn stable_schemas_from(get: &dyn Fn(&str) -> Option<String>) -> bool {
+    get("YM_STABLE_SCHEMAS").is_some_and(|v| v.trim() == "1")
+}
+
+#[cfg(test)]
+mod prefix1b_tests {
+    use super::stable_schemas_from;
+
+    #[test]
+    fn stable_schemas_only_on_one() {
+        let env = |v: Option<&'static str>| move |k: &str| (k == "YM_STABLE_SCHEMAS").then_some(v).flatten().map(String::from);
+        assert!(stable_schemas_from(&env(Some("1"))));
+        assert!(stable_schemas_from(&env(Some(" 1 "))));
+        assert!(!stable_schemas_from(&env(Some("0"))));
+        assert!(!stable_schemas_from(&env(Some(" "))));
+        assert!(!stable_schemas_from(&env(None)));
+    }
+}
+
+#[cfg(test)]
+mod pace2_tests {
+    use super::compose_effort_from;
+
+    fn env(effort: Option<&'static str>, run: Option<&'static str>) -> impl Fn(&str) -> Option<String> {
+        move |k: &str| match k {
+            "YM_COMPOSE_EFFORT" => effort.map(String::from),
+            "YANTRIK_MIND_RUN" => run.map(String::from),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn compose_effort_is_read_trimmed_and_blank_falls_to_the_default() {
+        assert_eq!(compose_effort_from(&env(Some(" easy "), None)), Some("easy".to_string()));
+        assert_eq!(compose_effort_from(&env(Some("  "), None)), None);
+        assert_eq!(compose_effort_from(&env(None, None)), None);
+        assert_eq!(compose_effort_from(&env(Some("high"), None)), Some("high".to_string()));
+    }
+
+    /// E.PACE2b: "easy" by default only for a Mind the desktop launched; `default` turns it off.
+    #[test]
+    fn easy_by_default_only_for_a_mind_the_desktop_launched() {
+        let run = Some("/run/yantrik-minds");
+        assert_eq!(compose_effort_from(&env(None, run)), Some("easy".to_string()));
+        assert_eq!(compose_effort_from(&env(Some(" "), run)), Some("easy".to_string()));
+        assert_eq!(compose_effort_from(&env(Some("default"), run)), None);
+        assert_eq!(compose_effort_from(&env(None, Some("  "))), None);
+    }
+}
+
+#[cfg(test)]
+mod thin2_tests {
+    use super::{completion_check_from, thin_desktop_from};
+
+    #[test]
+    fn thin_by_default_only_for_a_mind_the_desktop_launched() {
+        let env = |thin: Option<&'static str>, run: Option<&'static str>| {
+            move |k: &str| match k {
+                "YM_THIN_DESKTOP" => thin.map(String::from),
+                "YANTRIK_MIND_RUN" => run.map(String::from),
+                _ => None,
+            }
+        };
+        assert!(thin_desktop_from(&env(None, Some("/run/yantrik-minds"))));
+        assert!(!thin_desktop_from(&env(None, None)));
+        assert!(!thin_desktop_from(&env(Some("0"), Some("/run/yantrik-minds"))));
+        assert!(thin_desktop_from(&env(Some("1"), None)));
+        assert!(!thin_desktop_from(&env(None, Some("  "))));
+        // E.DONE1: with the thin path, unless switched off.
+        let check = |value: Option<&'static str>, run: Option<&'static str>| {
+            move |k: &str| match k {
+                "YM_COMPLETION_CHECK" => value.map(String::from),
+                "YANTRIK_MIND_RUN" => run.map(String::from),
+                _ => None,
+            }
+        };
+        assert!(completion_check_from(&check(None, Some("/run/yantrik-minds"))));
+        assert!(!completion_check_from(&check(Some("off"), Some("/run/yantrik-minds"))));
+        assert!(!completion_check_from(&check(Some(" 0 "), Some("/run/yantrik-minds"))));
+        assert!(!completion_check_from(&check(None, None)), "no thin path, no check");
+    }
 }
 
 pub fn engine(mem: &MemoryHandle, pool: mind_inference::InferencePool) -> ConversationEngine {
@@ -600,21 +824,39 @@ pub fn engine(mem: &MemoryHandle, pool: mind_inference::InferencePool) -> Conver
     // Web search backend: a self-hosted SearXNG instance (YM_SEARXNG_URL) when available — aggregates
     // many engines, no bot-challenge/rate-limit, indexes sites our direct fetch can't reach — with
     // keyless DuckDuckGo as the fallback. Falls back to plain DDG when no instance is configured.
-    let searcher: Arc<dyn mind_tools::WebSearch> = match std::env::var("YM_SEARXNG_URL")
+    let searcher: Arc<dyn mind_tools::WebSearch> = match mind_net::person_var("YM_SEARXNG_URL")
         .ok()
         .filter(|u| !u.trim().is_empty())
     {
         Some(url) => {
-            eprintln!("[search] using SearXNG at {url} (DDG fallback)");
+            // E.SEARCH2: the categories a general search asks for, when set (VM 520: general,science).
+            let categories = mind_net::person_var("YM_SEARXNG_CATEGORIES").ok();
+            eprintln!("[search] using SearXNG at {url} (DDG fallback; categories: {})", categories.as_deref().unwrap_or("the instance's default"));
             Arc::new(
                 mind_tools::SearxngSearch::new(url)
-                    .with_fallback(Arc::new(mind_tools::DdgSearch::new())),
+                    .with_fallback(Arc::new(mind_tools::DdgSearch::new()))
+                    .with_categories(categories),
             )
         }
         None => Arc::new(mind_tools::DdgSearch::new()),
     };
 
+    // E.NAME2: what the persona is built from, so a rename read at a desktop turn can rebuild it.
+    let (persona_name, persona_operator) = (
+        mind_name_from(&|k| std::env::var(k).ok(), std::fs::read_to_string(std::path::Path::new(&telegram::state_dir()).join("mind.name")).ok()),
+        std::env::var("YM_OPERATOR").unwrap_or_default(),
+    );
     let mut eng = ConversationEngine::new(memory.clone(), chat_pool, persona.clone())
+        .with_persona_parts(&persona_name, &persona_operator)
+        // E.THIN1/E.THIN2 (ARCH9): the thin desktop path, the default for a Mind the desktop launched.
+        .with_thin_desktop(thin_desktop_from(&|k| std::env::var(k).ok()))
+        .with_completion_check(completion_check_from(&|k| std::env::var(k).ok()))
+        // E.PACE2/E.PACE2b: compose's own effort, "easy" by default for a Mind the desktop launched.
+        .with_compose_effort(compose_effort_from(&|k| std::env::var(k).ok()))
+        // E.PREFIX1b: one schema block for every turn, off until the A/B on 541 decides.
+        .with_stable_schemas(stable_schemas_from(&|k| std::env::var(k).ok()))
+        // E.SPINE1: the ambient upcoming blocks, on until the A/B on 541 decides.
+        .with_ambient_upcoming(ambient_upcoming_from(&|k| std::env::var(k).ok()))
         // The cognitive flight recorder: every meaningful decision lands in a hash-chained
         // append-only log beside the DB (`YM_DECISION_LOG` overrides). Observes only; failure
         // is sticky-silent, never a turn-killer.
@@ -686,7 +928,7 @@ pub fn engine(mem: &MemoryHandle, pool: mind_inference::InferencePool) -> Conver
     // Smart-home awareness (Home Assistant): read-only entity states, when YM_HA_URL + YM_HA_TOKEN
     // are set. The first domain of the full-life world-model; control comes later, harm-gated.
     if let (Some(url), Some(tok)) = (
-        std::env::var("YM_HA_URL")
+        mind_net::person_var("YM_HA_URL")
             .ok()
             .filter(|u| !u.trim().is_empty()),
         std::env::var("YM_HA_TOKEN")
@@ -708,7 +950,9 @@ pub fn engine(mem: &MemoryHandle, pool: mind_inference::InferencePool) -> Conver
         if let Ok(raw) = std::fs::read_to_string(&path) {
             match serde_json::from_str::<serde_json::Value>(&raw) {
                 Ok(v) => {
-                    let configs = mind_tools::McpServerConfig::from_json(&v);
+                    let mut configs = mind_tools::McpServerConfig::from_json(&v);
+                    // E.HARN1 (yantrik-os #720): the desktop bridge never attaches itself as a mind.
+                    mind_tools::opt_out_of_auto_attach(&mut configs, mind_conversation::DESKTOP_SERVER);
                     if !configs.is_empty() {
                         let n = configs.len();
                         let hub = Arc::new(mind_tools::McpHub::new());
@@ -761,7 +1005,7 @@ pub fn engine(mem: &MemoryHandle, pool: mind_inference::InferencePool) -> Conver
     // exist. No allowlist, no hand: the writer isn't even constructed, and the executor would
     // fail-closed anyway. Two layers, same policy.
     if let (Ok(url), Ok(tok), Ok(allow)) = (
-        std::env::var("YM_HA_URL"),
+        mind_net::person_var("YM_HA_URL"),
         std::env::var("YM_HA_TOKEN"),
         std::env::var("YM_HA_ACTIONS_ALLOW"),
     ) {
@@ -819,17 +1063,19 @@ pub fn engine(mem: &MemoryHandle, pool: mind_inference::InferencePool) -> Conver
         .with_egress(egress.clone()),
     );
 
-    // A research sub-agent: web search + fetch + the mind's own read tools. Bounded ReAct, read-only.
+    // A research sub-agent: web search + fetch + GitHub. Bounded ReAct, read-only. E.EGRESS5 (the eighth
+    // review's HIGH): no inbox and no recall -- a sub-agent that holds no private context cannot write
+    // any into the searches and fetches it makes.
     let researcher = mind_agents::SubAgent::new(
         research_pool,
         host.clone(),
-        persona.clone(),
+        // The ninth pass (f): no profile fact in its persona either -- not the person's name.
+        RESEARCHER_PERSONA.to_string(),
         vec![
+            // E.EGRESS5b (the eleventh pass): not github either -- its notifications include private
+            // repositories, and an injected page could ask the sub-agent to search their titles.
             "web_search".into(),
             "fetch".into(),
-            "recall".into(),
-            "inbox".into(),
-            "github".into(),
         ],
         6,
     );
@@ -1608,6 +1854,22 @@ mod mind_name_tests {
         let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
         assert!(body.contains("engine_persona("), "engine() no longer takes its persona from engine_persona");
         assert!(!body.contains("default_persona("), "engine() fell back to the legacy persona");
+    }
+
+    /// E.EGRESS5 (the eighth and ninth passes): the research sub-agent holds no private context -- no
+    /// inbox, no recall, and a persona with no fact about the person -- so nothing private can reach
+    /// the searches and fetches it writes.
+    #[test]
+    fn the_researcher_holds_nothing_private() {
+        const SRC: &str = include_str!("lib.rs");
+        let body = SRC.split("let researcher = mind_agents::SubAgent::new(").nth(1).expect("the researcher is built");
+        let body = &body[..body.find(");").unwrap_or(body.len())];
+        assert!(body.contains("RESEARCHER_PERSONA"), "the researcher runs with the Mind's persona (the person's name in it)");
+        assert!(!body.contains("persona.clone()"), "the researcher runs with the Mind's persona");
+        for tool in ["\"inbox\"", "\"recall\"", "\"mail\"", "\"mail_search\"", "\"github\""] {
+            assert!(!body.contains(tool), "the researcher can read {tool}");
+        }
+        assert!(!super::RESEARCHER_PERSONA.contains("Yantrik Live") && !super::RESEARCHER_PERSONA.contains("{"));
     }
 
     /// A name is one line and at most 40 characters, so a value cannot carry instructions into the

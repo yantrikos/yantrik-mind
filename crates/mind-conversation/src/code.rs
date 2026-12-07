@@ -36,6 +36,12 @@ impl super::ConversationEngine {
     /// One radar pass. Returns Some(message) only when research revised beliefs; None = silence
     /// (nothing new, or nothing to research). Always stamps radar_last so failures don't hot-loop.
     pub async fn work_radar_run(&self) -> Option<String> {
+        // E.EGRESS5 (Pranab, 5 Oct): opt-in only -- it researches topics mined from the person's own
+        // messages, which sends them to search engines. Off, it does nothing, scheduled or asked.
+        if !work_radar_opted_in() {
+            eprintln!("[radar] off (YM_WORK_RADAR is not on) -- nothing sent");
+            return None;
+        }
         let now_ms = chrono::Utc::now().timestamp_millis();
         let _ = self
             .memory
@@ -298,10 +304,10 @@ impl super::ConversationEngine {
         } else {
             String::new()
         };
-        let nq = self.notify_queue.clone();
+        let nq = self.delegated_queue.for_job("paper");
         let inf = self.inference.clone();
         let mem = self.memory.clone();
-        let persona = self.persona.clone();
+        let persona = self.persona().clone();
         let key2 = key.clone();
         let title2 = title.clone();
         tokio::spawn(async move {
@@ -332,9 +338,7 @@ impl super::ConversationEngine {
             {
                 Ok(r) => r.text,
                 Err(e) => {
-                    nq.lock()
-                        .unwrap()
-                        .push(format!("📄 Read {key2} but distillation failed: {e}"));
+                    nq.push(format!("📄 Read {key2} but distillation failed: {e}"));
                     return;
                 }
             };
@@ -352,9 +356,7 @@ impl super::ConversationEngine {
                 })
                 .unwrap_or_default();
             if facts.is_empty() {
-                nq.lock()
-                    .unwrap()
-                    .push(format!("📄 Read {key2} but couldn't distill clean facts."));
+                nq.push(format!("📄 Read {key2} but couldn't distill clean facts."));
                 return;
             }
             let mut saved = 0usize;
@@ -506,7 +508,7 @@ impl super::ConversationEngine {
                     &serde_json::to_string(&pmap2).unwrap_or_default(),
                 )
                 .await;
-            nq.lock().unwrap().push(format!(
+            nq.push(format!(
                 "📄 Studied **{key2}** — learned {saved} facts + {related_n} connections to what I already know. \
                  `paper ask {key2} <q>` answers from memory; `paper adapt {key2}` proposes improvements to our code from it."
             ));
@@ -591,7 +593,7 @@ impl super::ConversationEngine {
             .inference
             .chat_grounded(
                 vec![
-                    ChatMessage::system(&self.persona),
+                    ChatMessage::system(&self.persona()),
                     ChatMessage::user(&prompt),
                 ],
                 cfg,
@@ -730,7 +732,7 @@ impl super::ConversationEngine {
             .inference
             .chat_household_attributed(
                 vec![
-                    ChatMessage::system(&self.persona),
+                    ChatMessage::system(&self.persona()),
                     ChatMessage::user(&prompt),
                 ],
                 cfg,
@@ -1066,7 +1068,7 @@ impl super::ConversationEngine {
                     if let Ok(r) = self
                         .inference
                         .chat_household_attributed(
-                            vec![ChatMessage::system(&self.persona), ChatMessage::user(&p)],
+                            vec![ChatMessage::system(&self.persona()), ChatMessage::user(&p)],
                             cfg,
                             concat!(module_path!(), ":forge-panel"),
                         )
@@ -1089,7 +1091,7 @@ impl super::ConversationEngine {
                 match self
                     .inference
                     .chat_household_attributed(
-                        vec![ChatMessage::system(&self.persona), ChatMessage::user(&p)],
+                        vec![ChatMessage::system(&self.persona()), ChatMessage::user(&p)],
                         cfg,
                         concat!(module_path!(), ":forge-synthesize"),
                     )
@@ -1179,7 +1181,7 @@ impl super::ConversationEngine {
                 match self
                     .inference
                     .chat_household_attributed(
-                        vec![ChatMessage::system(&self.persona), ChatMessage::user(&p)],
+                        vec![ChatMessage::system(&self.persona()), ChatMessage::user(&p)],
                         cfg,
                         concat!(module_path!(), ":forge-spec"),
                     )
@@ -1290,7 +1292,7 @@ impl super::ConversationEngine {
                 match self
                     .inference
                     .chat_household_attributed(
-                        vec![ChatMessage::system(&self.persona), ChatMessage::user(&p)],
+                        vec![ChatMessage::system(&self.persona()), ChatMessage::user(&p)],
                         cfg,
                         concat!(module_path!(), ":forge-build"),
                     )
@@ -1481,7 +1483,7 @@ impl super::ConversationEngine {
                 // fall back to the default chain only if the judge provider is down.
                 let judge_label =
                     std::env::var("YM_FORGE_JUDGE").unwrap_or_else(|_| "minimax".into());
-                let msgs = vec![ChatMessage::system(&self.persona), ChatMessage::user(&p)];
+                let msgs = vec![ChatMessage::system(&self.persona()), ChatMessage::user(&p)];
                 let judged = match self
                     .inference
                     .clone()
@@ -1786,10 +1788,10 @@ impl super::ConversationEngine {
         let skeleton = det.skeleton.clone();
         let det_facts = det.facts;
         let name2 = name.clone();
-        let nq = self.notify_queue.clone();
+        let nq = self.delegated_queue.for_job("codekb");
         let inf = self.inference.clone();
         let mem = self.memory.clone();
-        let persona = self.persona.clone();
+        let persona = self.persona().clone();
         tokio::spawn(async move {
             let alnum: String = name2
                 .chars()
@@ -1881,7 +1883,7 @@ impl super::ConversationEngine {
                     &chrono::Utc::now().timestamp_millis().to_string(),
                 )
                 .await;
-            nq.lock().unwrap().push(format!(
+            nq.push(format!(
                 "📖 Studied **{name2}** — {det_n} facts parsed straight from source across {module_count} modules \
                  ({file_count} files) + {synth_n} architecture facts from a single synthesis pass = {saved} total, \
                  for the cost of ONE LLM call. Ask me anything: `code ask {name2} <question>`. (`code study deep {name2}` \
@@ -1914,10 +1916,10 @@ impl super::ConversationEngine {
         let total_files: usize = modules.iter().map(|m| m.file_count).sum();
         let module_count = modules.len();
         let name2 = name.clone();
-        let nq = self.notify_queue.clone();
+        let nq = self.delegated_queue.for_job("codekb");
         let inf = self.inference.clone();
         let mem = self.memory.clone();
-        let persona = self.persona.clone();
+        let persona = self.persona().clone();
         tokio::spawn(async move {
             let alnum: String = name2
                 .chars()
@@ -1991,7 +1993,7 @@ impl super::ConversationEngine {
             }
 
             if all_facts.is_empty() {
-                nq.lock().unwrap().push(format!(
+                nq.push(format!(
                     "📖 Read {module_count} modules of {name2} but couldn't distill clean facts — the source may be too sparse."
                 ));
                 return;
@@ -2070,7 +2072,7 @@ impl super::ConversationEngine {
                     &chrono::Utc::now().timestamp_millis().to_string(),
                 )
                 .await;
-            nq.lock().unwrap().push(format!(
+            nq.push(format!(
                 "📖 Studied **{name2}** in depth — read {chunks_read} source passes across {modules_covered}/{module_count} modules \
                  ({total_files} files) and learned {saved} facts into memory (per-module + cross-module synthesis). \
                  I can now answer questions about it WITHOUT re-reading the code: `code ask {name2} <question>`."
@@ -2192,7 +2194,7 @@ impl super::ConversationEngine {
             .inference
             .chat_household_attributed(
                 vec![
-                    ChatMessage::system(&self.persona),
+                    ChatMessage::system(&self.persona()),
                     ChatMessage::user(&prompt),
                 ],
                 cfg,
@@ -2624,3 +2626,12 @@ impl super::ConversationEngine {
         }
     }
 }
+
+
+/// E.EGRESS5 (Pranab, 5 Oct): the work radar runs only when the person turned it on (`YM_WORK_RADAR=on`).
+pub(crate) fn work_radar_opted_in() -> bool {
+    mind_net::person_var("YM_WORK_RADAR").map(|v| v.trim().eq_ignore_ascii_case("on")).unwrap_or(false)
+}
+
+/// E.EGRESS5: what the person is told when they ask for the radar and it is off.
+pub(crate) const WORK_RADAR_OFF: &str = "The work radar is off. It researches topics from your recent messages, which sends those topics to search engines, so it runs only if you turn it on in settings (Work radar).";

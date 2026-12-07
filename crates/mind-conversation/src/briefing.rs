@@ -308,13 +308,21 @@ impl super::ConversationEngine {
             .flatten()
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
+        // E.NET1i (P3): the primary's summary is made from the primary's own rows and shared ones --
+        // a member's private DM is never read into it, and a member's break is not the primary's.
         let Ok(msgs) = self
             .memory
-            .messages_since(cursor, threshold + keep_tail)
+            .messages_since_visible(cursor, threshold + keep_tail, &mind_types::Scope::primary())
             .await
         else {
             return false;
         };
+        // E.MEM1: a conversation that ended at a break is not this one's to summarise -- move the
+        // cursor past the newest break and summarise only what came after, on a later pass.
+        if let Some(b) = msgs.iter().rposition(|(_, role, _)| role == "break") {
+            let _ = self.memory.profile_set("compact_cursor", &msgs[b].0.to_string()).await;
+            return false;
+        }
         if msgs.len() < threshold + keep_tail {
             return false; // not enough new conversation yet — stay cheap
         }
@@ -350,7 +358,7 @@ impl super::ConversationEngine {
             .inference
             .chat_grounded(
                 vec![
-                    ChatMessage::system(&self.persona),
+                    ChatMessage::system(&self.persona()),
                     ChatMessage::user(&prompt),
                 ],
                 cfg,
@@ -579,7 +587,7 @@ impl super::ConversationEngine {
             format!("\n{}", notes.join("\n"))
         };
         let messages = vec![
-            ChatMessage::system(&self.persona),
+            ChatMessage::system(&self.persona()),
             ChatMessage::system(format!(
                 "Compose a short morning briefing for the user from the data below. Lead with what \
                  needs attention; group by source; be terse and scannable (a line per item). Do NOT \

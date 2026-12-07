@@ -98,6 +98,13 @@ async fn run_loops(conv: Arc<ConversationEngine>, delivery: Arc<Delivery>) {
         // L3c: engagement housekeeping first — the stale resolvers and the shown-marker outbox —
         // so an unanswered claim closes on every box within a minute of its deadline.
         state.last_housekeeping = run_housekeeping(&conv, state.last_housekeeping).await;
+        // E.NOTICE1: due reminders become obligation notices where no phone is reachable.
+        state.last_reminders = run_reminders(&conv, &delivery, state.last_reminders).await;
+        // E.NOTICE1 A2: finished results are held for the next reply (and delegated ones queued as
+        // notices) where no phone drains them.
+        run_job_results(&conv, &delivery);
+        // E.INIT1 (Stage B): initiative candidates to the shadow ledger; nothing is delivered.
+        state.last_initiative = run_initiative_shadow(&conv, state.last_initiative).await;
         // Serial, legacy order; no spawn.
         state.last_ics = run_ics(&conv, process_start_ms, state.last_ics, &mut signals, cycle).await;
         state.last_lease_sweep =
@@ -133,6 +140,10 @@ async fn run_loops(conv: Arc<ConversationEngine>, delivery: Arc<Delivery>) {
 pub(crate) struct RunnerState {
     /// L3c: the housekeeping step's own clock (≤ 60 s).
     pub(crate) last_housekeeping: u64,
+    /// E.NOTICE1: the reminder scan's own clock (60 s).
+    pub(crate) last_reminders: u64,
+    /// E.INIT1: the initiative shadow pass's own clock (60 s).
+    pub(crate) last_initiative: u64,
     pub(crate) last_ics: u64,
     pub(crate) last_lease_sweep: u64,
     pub(crate) last_resolve: u64,
@@ -155,6 +166,55 @@ pub(crate) struct RunnerState {
 
 /// L3b: "spoke" for the process host — a proactive line was SENT within this window.
 const SPOKE_WINDOW_MS: i64 = 10 * 60 * 1000;
+
+/// E.INIT1: how often the initiative detectors run in shadow.
+const INITIATIVE_PERIOD_MS: u64 = 60_000;
+
+/// E.INIT1 (Stage B): run the initiative detectors in shadow -- candidates go to the ledger, and
+/// nothing is leased, queued or shown, whatever channel this box has. Calls no model.
+pub(crate) async fn run_initiative_shadow(conv: &ConversationEngine, last: u64) -> u64 {
+    let now = now_ms();
+    if now.saturating_sub(last) < INITIATIVE_PERIOD_MS {
+        return last;
+    }
+    let fresh = conv.shadow_initiative_at(now).await;
+    if fresh > 0 {
+        eprintln!("[loops] initiative shadow: {fresh} new candidate(s)");
+    }
+    now
+}
+
+/// E.NOTICE1: how often due reminders are scanned.
+const REMINDER_PERIOD_MS: u64 = 60_000;
+
+/// E.NOTICE1: a reminder the person asked for, come due, becomes ONE obligation notice in the
+/// durable outbox (`ConversationEngine::queue_due_reminders_at`). Only where no phone is reachable:
+/// the Telegram host keeps its own `reminder_loop`, so a reminder is never announced twice. Calls
+/// no model; speaks to nobody itself -- the desktop sender carries the notice.
+pub(crate) async fn run_reminders(conv: &ConversationEngine, delivery: &Delivery, last: u64) -> u64 {
+    let now = now_ms();
+    if now.saturating_sub(last) < REMINDER_PERIOD_MS {
+        return last;
+    }
+    if !delivery.telegram_reachable() && conv.has_notice_queue() {
+        if let Err(e) = conv.queue_due_reminders_at(now).await {
+            eprintln!("[loops] reminders: {e:#}");
+        }
+    }
+    now
+}
+
+/// E.NOTICE1 A2: where no phone is reachable, nothing drains the notify queues -- a research
+/// job's result evaporated on 541. Hold every result for the next reply, and queue a delegated one
+/// as an obligation notice. A reachable phone's poll loop drains them as before.
+pub(crate) fn run_job_results(conv: &ConversationEngine, delivery: &Delivery) {
+    if delivery.telegram_reachable() {
+        return;
+    }
+    if let Err(e) = conv.route_results_without_a_phone(now_ms()) {
+        eprintln!("[loops] job results: {e:#}");
+    }
+}
 
 /// L3c: the housekeeping cadence — the one process-hosted owner of the stale resolvers.
 const HOUSEKEEPING_PERIOD_MS: u64 = 60_000;

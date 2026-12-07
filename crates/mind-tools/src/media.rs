@@ -103,11 +103,12 @@ pub fn live_window_secs() -> u64 {
 }
 
 fn ytdlp_bin() -> String {
-    std::env::var("YM_YTDLP_BIN").unwrap_or_else(|_| "yt-dlp".into())
+    // E.NET1g: the person's to set (a wrapper could drop the proxy); otherwise the built-in default.
+    mind_net::person_var("YM_YTDLP_BIN").unwrap_or_else(|_| "yt-dlp".into())
 }
 
 fn ffmpeg_bin() -> String {
-    std::env::var("YM_FFMPEG_BIN").unwrap_or_else(|_| "ffmpeg".into())
+    mind_net::person_var("YM_FFMPEG_BIN").unwrap_or_else(|_| "ffmpeg".into())
 }
 
 /// Is an external binary actually present?
@@ -124,13 +125,47 @@ pub fn have(bin: &str) -> bool {
 /// Run a command under a hard wall-clock kill, so a hung download can never wedge the mind.
 /// Mirrors the headless-fetch pattern: `timeout` owns the deadline, argv owns the safety.
 fn run_bounded(bin: &str, args: &[&str]) -> anyhow::Result<std::process::Output> {
-    let out = Command::new("timeout")
-        .arg(PROC_TIMEOUT_SECS.to_string())
-        .arg(bin)
-        .args(args)
+    // E.NET1j: the public door when the OS has one -- yt-dlp's and ffmpeg's own hops cannot be checked here.
+    let out = bounded_command(bin, args, mind_net::outside_proxy().as_deref(), &ytdlp_bin(), &ffmpeg_bin())
         .output()
         .map_err(|e| anyhow::anyhow!("could not run {bin}: {e}"))?;
     Ok(out)
+}
+
+/// E.NET1g (review M2): yt-dlp and ffmpeg follow redirects and extractor- or playlist-chosen URLs the
+/// Mind never sees, so every hop they make must meet the egress proxy (which refuses loopback and
+/// the LAN): NO_PROXY is taken away from them, and the proxy is set explicitly -- in the env, and as
+/// yt-dlp's `--proxy` and ffmpeg's `-http_proxy`.
+fn bounded_command(bin: &str, args: &[&str], proxy: Option<&str>, ytdlp: &str, ffmpeg: &str) -> Command {
+    let mut cmd = Command::new("timeout");
+    cmd.arg(PROC_TIMEOUT_SECS.to_string()).arg(bin);
+    cmd.env_remove("NO_PROXY");
+    cmd.env_remove("no_proxy");
+    // E.NET1k (the review's M1): ffmpeg's http input otherwise allows rtp and udp -- SDP served over
+    // http made it bind UDP and send RTCP to any address, outside -http_proxy. Before its input.
+    if bin == ffmpeg {
+        cmd.args(["-protocol_whitelist", "http,https,tls,tcp,crypto,httpproxy"]);
+    }
+    // E.GRANT2 (M2): an ffmpeg that yt-dlp starts itself (captions over HLS it cannot do natively) is
+    // held to http(s) too, and no config file can undo any of this.
+    if bin == ytdlp {
+        cmd.args(["--ignore-config", "--downloader-args", "ffmpeg_i:-protocol_whitelist http,https,tls,tcp,crypto,httpproxy"]);
+    }
+    if let Some(p) = proxy {
+        cmd.env("HTTP_PROXY", p);
+        cmd.env("http_proxy", p);
+        cmd.env("HTTPS_PROXY", p);
+        cmd.env("https_proxy", p);
+        cmd.env("ALL_PROXY", p);
+        cmd.env("all_proxy", p);
+        if bin == ytdlp {
+            cmd.args(["--proxy", p]);
+        } else if bin == ffmpeg {
+            cmd.args(["-http_proxy", p]);
+        }
+    }
+    cmd.args(args);
+    cmd
 }
 
 /// A scratch directory for one media job, removed when the guard drops — the download is a means,
@@ -168,7 +203,9 @@ impl Drop for Scratch {
 
 /// Ask yt-dlp what this URL is, without downloading a byte of media.
 pub fn probe(url: &str) -> anyhow::Result<MediaProbe> {
-    crate::ssrf_check_pub(url)?;
+    // E.NET1i (P1): the child is handed only the form that was judged.
+    let url = crate::ssrf_check_pub(url)?;
+    let url = url.as_str();
     let bin = ytdlp_bin();
     if !have(&bin) {
         anyhow::bail!(
@@ -352,7 +389,9 @@ pub fn captions_window(text: &str, from_secs: u64, secs: u64) -> String {
 
 /// Fetch the publisher's own transcript. Prefers manual captions, falls back to auto.
 pub fn captions(url: &str) -> anyhow::Result<String> {
-    crate::ssrf_check_pub(url)?;
+    // E.NET1i (P1): the child is handed only the form that was judged.
+    let url = crate::ssrf_check_pub(url)?;
+    let url = url.as_str();
     let bin = ytdlp_bin();
     if !have(&bin) {
         anyhow::bail!("yt-dlp is not installed on this host");
@@ -427,11 +466,24 @@ fn stream_url(url: &str, want_audio: bool) -> anyhow::Result<String> {
                 .trim()
         );
     }
-    let s = String::from_utf8_lossy(&out.stdout);
-    s.lines()
+    checked_stream(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The stream address in yt-dlp's `-g` output. E.NET1g (review M2): yt-dlp chose it, not the person,
+/// so it is checked like any other address before ffmpeg is handed it.
+fn checked_stream(stdout: &str) -> anyhow::Result<String> {
+    checked_stream_with(stdout, &crate::ssrf_check_pub)
+}
+
+/// `checked_stream` with its check given (for tests).
+fn checked_stream_with(stdout: &str, check: &dyn Fn(&str) -> anyhow::Result<String>) -> anyhow::Result<String> {
+    let stream = stdout
+        .lines()
         .find(|l| l.starts_with("http"))
-        .map(|l| l.to_string())
-        .ok_or_else(|| anyhow::anyhow!("no stream url returned"))
+        .map(|l| l.trim().to_string())
+        .ok_or_else(|| anyhow::anyhow!("no stream url returned"))?;
+    // E.NET1i (P1): the canonical form, which ffmpeg reads as it was judged.
+    check(&stream)
 }
 
 /// One thing that was said, and when — the unit that lets speech line up with pictures.
@@ -521,7 +573,9 @@ pub fn transcribe_segments_at(
     secs: u64,
     from_secs: u64,
 ) -> anyhow::Result<Vec<Utterance>> {
-    crate::ssrf_check_pub(url)?;
+    // E.NET1i (P1): the child is handed only the form that was judged.
+    let url = crate::ssrf_check_pub(url)?;
+    let url = url.as_str();
     if !have(&ytdlp_bin()) {
         anyhow::bail!("yt-dlp is not installed on this host");
     }
@@ -614,7 +668,9 @@ pub fn keyframes_at(
     within_secs: u64,
     from_secs: u64,
 ) -> anyhow::Result<Vec<(u64, Vec<u8>)>> {
-    crate::ssrf_check_pub(url)?;
+    // E.NET1i (P1): the child is handed only the form that was judged.
+    let url = crate::ssrf_check_pub(url)?;
+    let url = url.as_str();
     if !have(&ffmpeg_bin()) {
         anyhow::bail!("ffmpeg is not installed on this host");
     }
@@ -677,6 +733,82 @@ pub fn keyframes_at(
 
 #[cfg(test)]
 mod tests {
+    /// E.NET1g (M2): the media tools never get NO_PROXY, and are handed the proxy three ways.
+    #[test]
+    fn media_tools_meet_the_proxy_on_every_hop() {
+        let p = "http://127.0.0.1:7450";
+        let args_of = |c: &std::process::Command| c.get_args().map(|a| a.to_string_lossy().to_string()).collect::<Vec<_>>();
+        let envs_of = |c: &std::process::Command| {
+            c.get_envs().map(|(k, v)| (k.to_string_lossy().to_string(), v.map(|v| v.to_string_lossy().to_string()))).collect::<Vec<_>>()
+        };
+        let y = super::bounded_command("yt-dlp", &["-g", "https://v.example/x"], Some(p), "yt-dlp", "ffmpeg");
+        assert_eq!(
+            args_of(&y)[1..],
+            ["yt-dlp", "--ignore-config", "--downloader-args", "ffmpeg_i:-protocol_whitelist http,https,tls,tcp,crypto,httpproxy", "--proxy", p, "-g", "https://v.example/x"],
+            "yt-dlp was not given the proxy, or its own ffmpeg is not held to http(s)"
+        );
+        // (Env names are case-insensitive on Windows, where both spellings are one variable.)
+        let has = |envs: &[(String, Option<String>)], key: &str, val: Option<&str>| {
+            envs.iter().any(|(k, v)| k.eq_ignore_ascii_case(key) && v.as_deref() == val)
+        };
+        let envs = envs_of(&y);
+        assert!(has(&envs, "no_proxy", None), "NO_PROXY reached yt-dlp: {envs:?}");
+        assert!(has(&envs, "https_proxy", Some(p)) && has(&envs, "http_proxy", Some(p)), "the env proxy was not set: {envs:?}");
+        let f = super::bounded_command("ffmpeg", &["-y", "-i", "https://s.example/a.m3u8"], Some(p), "yt-dlp", "ffmpeg");
+        assert_eq!(
+            args_of(&f)[1..6],
+            ["ffmpeg", "-protocol_whitelist", "http,https,tls,tcp,crypto,httpproxy", "-http_proxy", p],
+            "ffmpeg was not held to http(s) and the proxy before its input"
+        );
+        let bare = super::bounded_command("ffmpeg", &["-i", "https://s.example/a.m3u8"], None, "yt-dlp", "ffmpeg");
+        assert_eq!(args_of(&bare)[1..4], ["ffmpeg", "-protocol_whitelist", "http,https,tls,tcp,crypto,httpproxy"], "no proxy, and no whitelist either");
+        assert!(has(&envs_of(&f), "no_proxy", None), "no_proxy reached ffmpeg");
+        let w = super::bounded_command("whisper-cli", &["-m", "m.bin"], Some(p), "yt-dlp", "ffmpeg");
+        assert_eq!(args_of(&w)[1..], ["whisper-cli", "-m", "m.bin"], "a local tool was given network flags");
+        let none = super::bounded_command("yt-dlp", &["-g", "u"], None, "yt-dlp", "ffmpeg");
+        assert_eq!(
+            args_of(&none)[1..],
+            ["yt-dlp", "--ignore-config", "--downloader-args", "ffmpeg_i:-protocol_whitelist http,https,tls,tcp,crypto,httpproxy", "-g", "u"],
+            "no proxy configured, yet one was passed -- or the whitelist went with it"
+        );
+    }
+
+    /// E.NET1i (P1): what ffmpeg is handed is the form that was judged -- the `\\@` form a WHATWG
+    /// reading takes as news.example.org must not reach ffmpeg raw, where it means the LAN name.
+    #[test]
+    fn the_child_is_handed_the_form_that_was_judged() {
+        let public = |h: &str, p: u16| -> std::io::Result<Vec<std::net::SocketAddr>> {
+            match h {
+                "news.example.org" => Ok(vec![std::net::SocketAddr::from(([93, 184, 216, 34], p))]),
+                _ => Err(std::io::Error::other("no DNS")),
+            }
+        };
+        let raw = "http://news.example.org\\@gpu.example.ts.net:11434/x.m3u8";
+        let check = |u: &str| crate::ssrf_check_routed(u, &public, &|_: &str, _: Option<&mind_net::EgressTrust>| false, &|| None);
+        let judged = check(raw).unwrap();
+        assert_eq!(judged, "http://news.example.org/@gpu.example.ts.net:11434/x.m3u8");
+        // yt-dlp's -g printed the raw form: ffmpeg gets the canonical one.
+        let handed = super::checked_stream_with(&format!("WARNING: something\n{raw}\n"), &check).unwrap();
+        assert_eq!(handed, judged, "ffmpeg would have been handed the raw line");
+        // Every media entry rebinds its URL to what the check returned.
+        let src = include_str!("media.rs").split("#[cfg(test)]").next().unwrap_or("");
+        assert_eq!(src.matches("bounded_command(bin, args, mind_net::outside_proxy().as_deref()").count(), 1, "the media children are not on the public door");
+        assert_eq!(src.matches("let url = crate::ssrf_check_pub(url)?;").count(), 4, "a media entry hands on the unchecked string");
+        assert_eq!(src.matches("crate::ssrf_check_pub(url)?;").count(), 4, "a check's answer is thrown away");
+    }
+
+    /// E.NET1g (M2): a stream address yt-dlp hands back is checked before ffmpeg gets it.
+    #[test]
+    fn a_stream_address_from_yt_dlp_is_checked() {
+        for inside in ["http://127.0.0.1:8341/slots\n", "https://192.168.4.10:8123/x.m3u8\n", "WARNING: x\nhttp://[::1]:7440/mcp\n"] {
+            assert!(super::checked_stream(inside).is_err(), "ffmpeg would have been handed {inside:?}");
+        }
+        assert!(super::checked_stream("no address here\n").is_err());
+        // E.NET1i (P1): the line yt-dlp printed is not what ffmpeg gets -- the canonical form is.
+        let canon = super::checked_stream("http://127.0.0.1:8341/slots\n");
+        assert!(canon.is_err());
+    }
+
     use super::*;
 
     fn probe_of(dur: u64, live: bool, caps: bool) -> MediaProbe {

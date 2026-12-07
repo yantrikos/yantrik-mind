@@ -108,14 +108,223 @@ impl super::ConversationEngine {
     /// event or a birthday is a fact about the world, not a commitment the mind is holding, so
     /// there is nothing to dismiss. A `None` row must render without a dismiss control rather
     /// than with one that fails.
+    /// E.SPINE1: the `upcoming` tool's answer -- every item in the next `days`, then the open
+    /// reminders that carry no date. No cap: a partial list reads as the whole.
+    pub(crate) async fn upcoming_list(&self, days: i64, ctx: &mind_types::AccessContext) -> String {
+        // E.CAL1 (541: the desktop calendar's trip reminder missed 8 of 8): the calendar the person
+        // keeps on this desktop belongs to calendar-service -- read it, never copy it.
+        let desk = if self.desktop_attached() { Some(self.desktop_calendar_lines(days).await) } else { None };
+        // E.CAL3b (541 A8: "the only upcoming calendar item … scheduled for today", at 23:1x, past its
+        // "(already past)" label): what is past is not upcoming, so it is not offered.
+        let desk = desk.map(|read| read.map(|lines| lines.into_iter().filter(|l| !l.starts_with("earlier today ")).collect::<Vec<_>>()));
+        let spine = self.with_told(self.upcoming_spine(days).await, days, ctx).await;
+        let dated: std::collections::HashSet<String> = spine.iter().filter_map(|(_, _, id)| id.clone()).collect();
+        let (reminders, _) = self.split_tasks().await;
+        let undated: Vec<&Task> = reminders.iter().filter(|t| !dated.contains(&t.id) && t.due_ms.is_none()).collect();
+        // E.REM2: "tomorrow" needs today -- 541 called today's items tomorrow's.
+        let today = format!("Today is {}.", local_now().format("%a %-d %b"));
+        let calendar = match &desk {
+            Some(Ok(lines)) if !lines.is_empty() => format!("\nOn your calendar:{}", lines.iter().map(|l| format!("\n- {l}")).collect::<String>()),
+            Some(Ok(_)) => "\nOn your calendar: nothing.".to_string(),
+            // E.CAL1b (541: "Nothing is scheduled for this week", then the calendar went unread):
+            // what could not be read comes first, and nothing below may be called the whole week.
+            Some(Err(())) => "\nThe desktop calendar could not be read, so what is on it is unknown -- say that first. \
+Only the reminders I keep are below."
+                .to_string(),
+            None => String::new(),
+        };
+        let unread = matches!(desk, Some(Err(())));
+        if spine.is_empty() && undated.is_empty() {
+            if unread {
+                return format!("{today}{calendar}\nNo reminders of mine in the next {days} days, and none open.");
+            }
+            let other = if desk.is_some() { "Nothing else" } else { "Nothing" };
+            return format!("{today}{calendar}\n{other} in the next {days} days, and no open reminders.");
+        }
+        // E.CAL2c (541: "Nothing is scheduled for you this week. The only event … is today at 18:00"):
+        // beside a calendar that lists events, this section is only the reminders I keep.
+        let listed = matches!(&desk, Some(Ok(lines)) if !lines.is_empty());
+        let scoped = unread || listed;
+        let mut out = if scoped {
+            format!("{today}{calendar}\nMy reminders, next {days} days:")
+        } else {
+            format!("{today}{calendar}\nNext {days} days:")
+        };
+        if spine.is_empty() {
+            out.push_str(if scoped { " none." } else { " nothing dated." });
+        }
+        for (_, line, _) in &spine {
+            out.push_str(&format!("\n- {line}"));
+        }
+        if !undated.is_empty() {
+            out.push_str("\nOpen reminders with no date:");
+            for t in undated {
+                out.push_str(&format!("\n- {}", t.description));
+            }
+        }
+        out
+    }
+
+    /// #60: what is on for a calendar period -- "this week" is Monday to Sunday, past days included --
+    /// read from the desktop calendar with `events_between(from, to)` for exactly that range, beside
+    /// the reminders and dates the Mind holds inside it. The answer names the dates it covers.
+    pub(crate) async fn period_list(&self, range: &crate::period::DateRange, ctx: &mind_types::AccessContext) -> String {
+        let offset = *local_now().offset();
+        let edge = |d: chrono::NaiveDate, end: bool| {
+            let t = if end { d.and_hms_opt(23, 59, 59) } else { d.and_hms_opt(0, 0, 0) };
+            t.and_then(|t| t.and_local_timezone(offset).single()).map_or(0, |t| t.timestamp_millis())
+        };
+        let (floor, horizon) = (edge(range.from, false), edge(range.to, true));
+        let desk = if self.desktop_attached() { Some(self.desktop_calendar_between(range.from, range.to).await) } else { None };
+        let spine = self.with_told_between(self.spine_between(floor, horizon).await, floor, horizon, ctx).await;
+        let today = format!("Today is {}.", local_now().format("%a %-d %b"));
+        let mut out = format!("{today}\nCovering {} (calendar days, past ones included).", range.label);
+        match &desk {
+            Some(Ok(lines)) if !lines.is_empty() => {
+                out.push_str("\nOn your calendar:");
+                lines.iter().for_each(|l| out.push_str(&format!("\n- {l}")));
+            }
+            Some(Ok(_)) => out.push_str("\nOn your calendar: nothing."),
+            Some(Err(())) => out.push_str("\nThe desktop calendar could not be read, so what is on it is unknown -- say that first."),
+            None => {}
+        }
+        let scoped = desk.is_some();
+        if spine.is_empty() {
+            if !scoped {
+                out.push_str("\nNothing is on for that period.");
+            }
+        } else {
+            out.push_str(if scoped { "\nMy reminders and dates in that period:" } else { "\nIn that period:" });
+            for (_, line, _) in &spine {
+                out.push_str(&format!("\n- {line}"));
+            }
+        }
+        out
+    }
+
+    /// E.CAL1: the desktop calendar's events in the next `days`, as lines -- `Err` when it cannot be
+    /// read. calendar-service starts on demand: on "no socket" it is started ONCE, then asked again.
+    async fn desktop_calendar_lines(&self, days: i64) -> std::result::Result<Vec<String>, ()> {
+        let today = local_now().date_naive();
+        self.desktop_calendar_between(today, today + chrono::Duration::days(days)).await
+    }
+
+    /// #60: the desktop calendar's events from `from` to `to`, inclusive -- `events_between` over a
+    /// calendar-week range, past days included.
+    async fn desktop_calendar_between(&self, from: chrono::NaiveDate, to: chrono::NaiveDate) -> std::result::Result<Vec<String>, ()> {
+        let (from, to) = (from.format("%Y-%m-%d").to_string(), to.format("%Y-%m-%d").to_string());
+        // E.CAL4 (520 at 2299, turn 1165: "unknown action 'list_events'; this app offers: ...
+        // events_between ..."): the action the Calendar app's own describe offers.
+        let ask = calendar_read(CALENDAR_READ, &from, &to);
+        let mut obs = Box::pin(self.run_agent_tool(crate::desktop::ACT, &ask)).await;
+        if obs.to_lowercase().contains("no socket") {
+            let start = serde_json::json!({"app": "shell", "action": "start_service", "args": {"name": "calendar"}});
+            let _ = Box::pin(self.run_agent_tool(crate::desktop::ACT, &start)).await;
+            obs = Box::pin(self.run_agent_tool(crate::desktop::ACT, &ask)).await;
+        }
+        if obs.contains("unknown action") {
+            eprintln!("[calendar] the desktop calendar refused {CALENDAR_READ}: unknown action -- trying {CALENDAR_READ_OLD}");
+            // Older builds' calendar-service (E.CAL1) answered list_events.
+            obs = Box::pin(self.run_agent_tool(crate::desktop::ACT, &calendar_read(CALENDAR_READ_OLD, &from, &to))).await;
+            if obs.contains("unknown action") {
+                eprintln!("[calendar] the desktop calendar refused {CALENDAR_READ_OLD} too: unknown action");
+            }
+        }
+        calendar_event_lines(&obs)
+    }
+
+    /// E.SPINE3 (541: "Arun's birthday is on Tuesday 20 October" went to `remember`, and "what's
+    /// coming up this week?" said nothing was): the dated things the person TOLD me, in the next
+    /// `days`, as `upcoming` rows -- read with the speaker's own context, so a member never sees the
+    /// primary's private dates. Never the Mind's own hypotheses or inferences.
+    pub(crate) async fn told_dates(&self, days: i64, ctx: &mind_types::AccessContext) -> Vec<(i64, String)> {
+        let now = local_now().timestamp_millis();
+        self.told_dates_between(now - 86_400_000 / 2, now + days * 86_400_000, ctx).await
+    }
+
+    /// #60: the same over `floor..=horizon` (epoch ms).
+    pub(crate) async fn told_dates_between(&self, floor: i64, horizon: i64, ctx: &mind_types::AccessContext) -> Vec<(i64, String)> {
+        const MONTHS: &str = "january february march april MAY june july august september october november december";
+        let today = local_now();
+        let Ok(beliefs) = self.memory.beliefs_matching_n(MONTHS, 200, ctx).await else { return Vec::new() };
+        let mut out = Vec::new();
+        for b in beliefs {
+            // Told only: the Mind's hypotheses are `dmn`/inferred, never told (E.MEM3's classes).
+            if Self::epistemic_class(&b.provenance) != "told" {
+                continue;
+            }
+            let Some(ms) = parse_text_date_ms(&b.statement, &today) else { continue };
+            if ms < floor || ms > horizon {
+                continue;
+            }
+            let when = chrono::DateTime::from_timestamp_millis(ms)
+                .map(|t| t.with_timezone(today.offset()).format("%a %b %-d").to_string())
+                .unwrap_or_default();
+            let mut short: String = b.statement.trim().chars().take(90).collect();
+            if b.statement.trim().chars().count() > 90 {
+                short.push('\u{2026}');
+            }
+            out.push((ms, format!("{when}: {short}")));
+        }
+        out
+    }
+
+    /// E.SPINE3: `spine` with the told dates merged in. One that names the same day and shares a
+    /// name with a row already there (a task and a told belief for one birthday) is the same
+    /// occasion, so it is not added twice.
+    pub(crate) async fn with_told(
+        &self,
+        spine: Vec<(i64, String, Option<String>)>,
+        days: i64,
+        ctx: &mind_types::AccessContext,
+    ) -> Vec<(i64, String, Option<String>)> {
+        let now = local_now().timestamp_millis();
+        self.with_told_between(spine, now - 86_400_000 / 2, now + days * 86_400_000, ctx).await
+    }
+
+    /// #60: `with_told` over `floor..=horizon` (epoch ms).
+    pub(crate) async fn with_told_between(
+        &self,
+        mut spine: Vec<(i64, String, Option<String>)>,
+        floor: i64,
+        horizon: i64,
+        ctx: &mind_types::AccessContext,
+    ) -> Vec<(i64, String, Option<String>)> {
+        let offset = *local_now().offset();
+        let day = |ms: i64| chrono::DateTime::from_timestamp_millis(ms).map(|t| t.with_timezone(&offset).date_naive());
+        let names = |line: &str| -> std::collections::HashSet<String> {
+            line.split_once(": ")
+                .map_or(line, |(_, rest)| rest)
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| w.chars().count() >= 4 && w.chars().next().is_some_and(char::is_uppercase))
+                .map(str::to_lowercase)
+                .collect()
+        };
+        for (ms, line) in self.told_dates_between(floor, horizon, ctx).await {
+            let mine = names(&line);
+            let same = spine.iter().any(|(m, l, _)| day(*m) == day(ms) && !names(l).is_disjoint(&mine));
+            if !same {
+                spine.push((ms, line, None));
+            }
+        }
+        spine.sort_by_key(|(ms, _, _)| *ms);
+        spine
+    }
+
     pub(crate) async fn upcoming_spine(&self, days: i64) -> Vec<(i64, String, Option<String>)> {
+        let now = local_now().timestamp_millis();
+        self.spine_between(now - 86_400_000 / 2, now + days * 86_400_000).await
+    }
+
+    /// #60: the spine over `floor..=horizon` (epoch ms). `upcoming_spine` is this from half a day ago
+    /// to `days` ahead; a calendar week is this from its Monday to its Sunday.
+    pub(crate) async fn spine_between(&self, floor: i64, horizon: i64) -> Vec<(i64, String, Option<String>)> {
         let today = local_now();
         let now = today.timestamp_millis();
-        let horizon = now + days * 86_400_000;
         let mut out: Vec<(i64, String, Option<String>)> = Vec::new();
         for e in self.load_calendar().await {
             let ms = e.get("when_ms").and_then(|x| x.as_i64()).unwrap_or(0);
-            if ms >= now - 86_400_000 / 2 && ms <= horizon {
+            if ms >= floor && ms <= horizon {
                 let title = e.get("title").and_then(|x| x.as_str()).unwrap_or("?");
                 let src = if e.get("source").and_then(|x| x.as_str()) == Some("ics") {
                     " (ext)"
@@ -132,12 +341,17 @@ impl super::ConversationEngine {
                 out.push((ms, format!("{when}: {title}{src}"), None));
             }
         }
-        for (name, label, d, mmdd) in self.upcoming_people_dates(days).await {
-            out.push((
-                now + d * 86_400_000,
-                format!("{mmdd}: {name}'s {label}"),
-                None,
-            ));
+        // People's key dates on the days of the range, past days included (#60). A date has a day, not
+        // a time: it sits at local noon, and the range's edges keep their time of day.
+        let day_of = |ms: i64| chrono::DateTime::from_timestamp_millis(ms).map(|t| t.with_timezone(today.offset()).date_naive());
+        if let (Some(from_day), Some(to_day)) = (day_of(floor), day_of(horizon)) {
+            for (name, label, date, mmdd) in self.people_dates_between(from_day, to_day).await {
+                let noon = date.and_hms_opt(12, 0, 0).and_then(|t| t.and_local_timezone(*today.offset()).single()).map_or(now, |t| t.timestamp_millis());
+                // The range's own edges still cut: a day that ends past the horizon's time is not in it.
+                if noon >= floor && noon <= horizon {
+                    out.push((noon, format!("{mmdd}: {name}'s {label}"), None));
+                }
+            }
         }
         let (reminders, _) = self.split_tasks().await;
         for t in &reminders {
@@ -152,7 +366,7 @@ impl super::ConversationEngine {
                 // dated 8–17 July, in_days -36 to -28. The client compounded it by rendering every
                 // non-positive in_days as "today", so month-old commitments read as due now. Same
                 // half-day floor as events: something due this morning is still worth seeing tonight.
-                if ms >= now - 86_400_000 / 2 && ms <= horizon {
+                if ms >= floor && ms <= horizon {
                     let mut short: String = t.description.chars().take(90).collect();
                     if t.description.chars().count() > 90 {
                         short.push('…'); // a silent mid-phrase cut ("…by July 1") reads as wrong data
@@ -485,7 +699,7 @@ impl super::ConversationEngine {
             .inference
             .chat_grounded(
                 vec![
-                    ChatMessage::system(&self.persona),
+                    ChatMessage::system(&self.persona()),
                     ChatMessage::user(&prompt),
                 ],
                 cfg,
@@ -496,5 +710,221 @@ impl super::ConversationEngine {
             .trim()
             .to_string();
         Some(format!("🎗 {title} — in {in_min} min.\n\n{body}"))
+    }
+}
+
+/// E.CAL1: the JSON array `calendar list_events` returns, as "Ddd D Mon HH:MM: title" lines (all-day
+/// events without a time). `Err` when no array of events can be read from the result.
+///
+/// E.CAL1c (yantrik-os #833's `yos act` print): the summary, "accepted: …", the result as indented
+/// JSON -- printed only when it is not empty -- then a `state: {…}` line whose `upcoming` array may
+/// run past the asked range. So only the text before the state line is read, one JSON value at a
+/// time from each `[`; with no array of titled events, an accepted act is an empty calendar.
+pub(crate) fn calendar_event_lines(obs: &str) -> std::result::Result<Vec<String>, ()> {
+    calendar_event_lines_at(obs, local_now().naive_local())
+}
+
+/// E.CAL2 (541: "Trip reminder -- Dallas tomorrow" at 18:00 TODAY was told as tomorrow, three times
+/// of three): each day relative to `today`, and the title in quotes, so the title's own date words
+/// are not read as the event's date. Read as of the start of `today`.
+pub(crate) fn calendar_event_lines_on(obs: &str, today: chrono::NaiveDate) -> std::result::Result<Vec<String>, ()> {
+    calendar_event_lines_at(obs, today.and_hms_opt(0, 0, 0).unwrap_or_default())
+}
+
+/// E.CAL3 (541: at 20:50, "your next scheduled item is today at 18:00"): as of `now`, so a timed
+/// event earlier today says it is already past.
+/// E.CAL4: the Calendar app's read of a date range, as its describe offers it --
+/// `events_between(from, to)`, YYYY-MM-DD, inclusive, up to 62 days.
+pub(crate) const CALENDAR_READ: &str = "events_between";
+/// E.CAL1's action, which older builds' calendar-service answered.
+pub(crate) const CALENDAR_READ_OLD: &str = "list_events";
+
+/// E.CAL4: the call for `action` over `from`..=`to`, each action with its own argument names.
+pub(crate) fn calendar_read(action: &str, from: &str, to: &str) -> serde_json::Value {
+    let args = if action == CALENDAR_READ_OLD {
+        serde_json::json!({"start_date": from, "end_date": to})
+    } else {
+        serde_json::json!({"from": from, "to": to})
+    };
+    serde_json::json!({"app": "calendar", "action": action, "args": args})
+}
+
+pub(crate) fn calendar_event_lines_at(obs: &str, now: chrono::NaiveDateTime) -> std::result::Result<Vec<String>, ()> {
+    let today = now.date();
+    let head = obs.split("state: {").next().unwrap_or(obs);
+    // E.PRIV2 (yantrik-os #930 on 520: with Private mode on, the answer is `accepted`, `result: null`,
+    // "Private mode is on; this app's contents are hidden."): hidden is not empty -- unreadable.
+    // The envelope's KEYS and the OS's own sentences only -- an event titled "PRIVATE: dentist" or
+    // "Tax withheld review" is a title, not Private mode.
+    const MARKS: [&str; 5] = [
+        "\"private\": true",
+        "\"private\":true",
+        "\"withheld\":",
+        "Private mode is on; this app's contents are hidden",
+        "has turned on Private mode",
+    ];
+    if MARKS.iter().any(|m| head.contains(m)) {
+        return Err(());
+    }
+    let mut found: Option<Vec<serde_json::Value>> = None;
+    let mut untitled = false;
+    for (i, _) in head.match_indices('[') {
+        let mut values = serde_json::Deserializer::from_str(&head[i..]).into_iter::<serde_json::Value>();
+        let Some(Ok(serde_json::Value::Array(items))) = values.next() else { continue };
+        if items.is_empty() {
+            found.get_or_insert_with(Vec::new);
+            continue;
+        }
+        if !items.iter().all(|e| e.is_object()) {
+            continue;
+        }
+        if items.iter().all(|e| e.get("title").and_then(|t| t.as_str()).is_some()) {
+            found = Some(items);
+            break;
+        }
+        untitled = true;
+    }
+    let events = match found {
+        Some(events) if !events.is_empty() || !untitled => events,
+        None if !untitled && head.contains("accepted: True") => Vec::new(),
+        _ => return Err(()),
+    };
+    let mut out = Vec::new();
+    for e in events {
+        let Some(title) = e.get("title").and_then(|t| t.as_str()) else { return Err(()) };
+        let start = e.get("start").and_then(|t| t.as_str()).unwrap_or("");
+        let all_day = e.get("is_all_day").and_then(|v| v.as_bool()).unwrap_or(false);
+        let parsed = chrono::NaiveDateTime::parse_from_str(start, "%Y-%m-%dT%H:%M:%S").ok();
+        let day = parsed.map(|t| match (t.date() - today).num_days() {
+            -1 => "yesterday".to_string(),
+            0 => "today".to_string(),
+            1 => "tomorrow".to_string(),
+            _ => t.format("%a %-d %b").to_string(),
+        });
+        let when = match (parsed, &day) {
+            (Some(t), Some(_)) if !all_day && t.date() == today && t < now => format!("earlier today {} (already past)", t.format("%H:%M")),
+            (Some(t), Some(day)) if !all_day => format!("{day} {}", t.format("%H:%M")),
+            (_, Some(day)) => day.clone(),
+            _ => start.to_string(),
+        };
+        // E.CAL2b (541: `today 18:00: "Trip reminder -- Dallas tomorrow"` was still told as
+        // tomorrow): a title whose own date word is not the event's day says so.
+        let note = day
+            .as_deref()
+            .and_then(|day| title_day_word(title).filter(|w| *w != day && !(*w == "tonight" && day == "today")))
+            .map(|w| {
+                let day = day.as_deref().unwrap_or("");
+                let on = if ["yesterday", "today", "tomorrow"].contains(&day) { "" } else { "on " };
+                format!(" -- its title says \"{w}\", but the event itself is {on}{day}")
+            })
+            .unwrap_or_default();
+        out.push(format!("{when}: \"{title}\"{note}"));
+    }
+    Ok(out)
+}
+
+/// E.CAL2b: the relative day word a title carries as a whole word, if any.
+fn title_day_word(title: &str) -> Option<&'static str> {
+    let lower = title.to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).collect();
+    ["today", "tonight", "tomorrow", "yesterday"].into_iter().find(|w| words.contains(w))
+}
+
+#[cfg(test)]
+mod cal1_tests {
+    use super::{calendar_event_lines_at, calendar_event_lines_on};
+
+    /// E.PRIV2 (yantrik-os #930, observed on 520 at 9cbbb287): Private mode's answer is not an empty
+    /// calendar; a real empty one still is; a title that says PRIVATE or withheld is just a title.
+    #[test]
+    fn private_mode_is_not_an_empty_calendar() {
+        let at = chrono::NaiveDate::from_ymd_opt(2026, 10, 25).unwrap().and_hms_opt(9, 0, 0).unwrap();
+        let envelope = r#"Done — {"jsonrpc":"2.0","result":{"accepted":true,"action_id":"calendar#3","app":"calendar","private":true,"result":null,"revision":"aa0b2576ec7e78bd","settled":true,"state":{"private":true},"summary":"Private mode is on; this app's contents are hidden.","withheld":"Private mode is on; what this action answered is not shown to this caller."},"id":1}
+accepted: True, settled: True"#;
+        assert_eq!(calendar_event_lines_at(envelope, at), Err(()), "Private mode read as an empty calendar");
+        let door = "REFUSED — nothing was run. PRIVATE: the person has turned on Private mode. Nothing on this desktop is shown to agents or done for them until they turn it off. Nothing was run.";
+        assert_eq!(calendar_event_lines_at(door, at), Err(()));
+        let empty = "Done — Calendar\naccepted: True, settled: True\n[]";
+        assert_eq!(calendar_event_lines_at(empty, at), Ok(Vec::new()), "a real empty calendar");
+        let titles = r#"accepted: True
+[{"title":"PRIVATE: dentist","start":"2026-10-25T10:00:00","is_all_day":false},{"title":"Tax withheld review","start":"2026-10-25T11:00:00","is_all_day":false}]"#;
+        assert_eq!(calendar_event_lines_at(titles, at).map(|v| v.len()), Ok(2), "a title is not Private mode");
+    }
+
+    /// E.CAL4 (520 at 2299, turn 1165: `list_events` refused as an unknown action): the read is the
+    /// action the Calendar app's own describe offers, and its real answers parse -- an empty week is
+    /// an empty calendar, not one that could not be read.
+    #[test]
+    fn the_calendar_is_read_with_the_action_it_offers() {
+        const DESCRIBE: &str = include_str!("../fixtures/desktop/describe_calendar_fold_d95f4444.txt");
+        assert!(DESCRIBE.contains(&format!("act: {}(from, to)", super::CALENDAR_READ)), "the calendar no longer offers {}", super::CALENDAR_READ);
+        assert_eq!(super::calendar_read(super::CALENDAR_READ, "2026-10-31", "2026-11-10")["args"], serde_json::json!({"from": "2026-10-31", "to": "2026-11-10"}));
+        assert_eq!(super::calendar_read(super::CALENDAR_READ_OLD, "2026-10-31", "2026-11-10")["args"], serde_json::json!({"start_date": "2026-10-31", "end_date": "2026-11-10"}));
+        let at = chrono::NaiveDate::from_ymd_opt(2026, 10, 20).unwrap().and_hms_opt(9, 0, 0).unwrap();
+        let empty = include_str!("../fixtures/desktop/act_events_between_empty_2299.txt");
+        assert_eq!(calendar_event_lines_at(empty, at), Ok(Vec::new()), "an empty week read as unreadable");
+        let three = include_str!("../fixtures/desktop/act_events_between_three_2299.txt");
+        let lines = calendar_event_lines_at(three, at).expect("the real events_between answer did not parse");
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("Lunch with Sam")), "{lines:?}");
+    }
+
+    /// E.CAL3 (541: "next scheduled item is today at 18:00", asked at 20:50).
+    #[test]
+    fn an_event_earlier_today_says_it_is_past() {
+        let at_2050 = chrono::NaiveDate::from_ymd_opt(2026, 10, 16).unwrap().and_hms_opt(20, 50, 0).unwrap();
+        let events = r#"[{"title":"Trip reminder - Dallas","start":"2026-10-16T18:00:00","is_all_day":false},{"title":"Call home","start":"2026-10-16T21:30:00","is_all_day":false},{"title":"Holiday","start":"2026-10-16T00:00:00","is_all_day":true},{"title":"Dentist","start":"2026-10-17T09:00:00","is_all_day":false}]"#;
+        assert_eq!(
+            calendar_event_lines_at(events, at_2050).unwrap(),
+            vec![
+                "earlier today 18:00 (already past): \"Trip reminder - Dallas\"".to_string(),
+                "today 21:30: \"Call home\"".to_string(),
+                "today: \"Holiday\"".to_string(),
+                "tomorrow 09:00: \"Dentist\"".to_string(),
+            ]
+        );
+    }
+
+    /// The absolute cases read from 1 Oct, so no event below is today or tomorrow.
+    fn calendar_event_lines(obs: &str) -> Result<Vec<String>, ()> {
+        calendar_event_lines_on(obs, chrono::NaiveDate::from_ymd_opt(2026, 10, 1).unwrap())
+    }
+
+    #[test]
+    fn list_events_json_becomes_lines_and_garbage_is_an_error() {
+        let ok = r#"Done -- Calendar -- [{"id":"e1","title":"Trip reminder -- Dallas tomorrow","start":"2026-10-16T18:00:00","end":"2026-10-16T18:30:00","is_all_day":false},{"id":"e2","title":"Holiday","start":"2026-10-19T00:00:00","is_all_day":true}]"#;
+        assert_eq!(
+            calendar_event_lines(ok).unwrap(),
+            vec!["Fri 16 Oct 18:00: \"Trip reminder -- Dallas tomorrow\" -- its title says \"tomorrow\", but the event itself is on Fri 16 Oct".to_string(), "Mon 19 Oct: \"Holiday\"".to_string()]
+        );
+        assert_eq!(calendar_event_lines("[]").unwrap(), Vec::<String>::new());
+        assert!(calendar_event_lines("calendar is closed (no socket)").is_err());
+        assert!(calendar_event_lines("[{\"no\": \"title\"}]").is_err());
+
+        // E.CAL1c: as `yos act calendar list_events` prints it (yantrik-os #833).
+        let printed = "Done \u{2014} Calendar \u{2014} 1 event in [16 Oct \u{2013} 23 Oct]\naccepted: True, settled: True\nrevision: 7\n[\n  {\n    \"id\": \"e1\",\n    \"title\": \"Trip reminder - Dallas tomorrow\",\n    \"start\": \"2026-10-16T18:00:00\",\n    \"end\": \"2026-10-16T18:30:00\",\n    \"is_all_day\": false\n  }\n]\nstate: {\"events\":2,\"upcoming\":[{\"id\":\"e9\",\"title\":\"Dentist\",\"start\":\"2026-11-30T09:00:00\"}]}\n";
+        assert_eq!(calendar_event_lines(printed).unwrap(), vec!["Fri 16 Oct 18:00: \"Trip reminder - Dallas tomorrow\" -- its title says \"tomorrow\", but the event itself is on Fri 16 Oct".to_string()]);
+        // Nothing in range: yos prints no result, and the state's `upcoming` is not this week.
+        let empty = "Done \u{2014} Calendar \u{2014} no events in range\naccepted: True, settled: True\nstate: {\"events\":1,\"upcoming\":[{\"id\":\"e9\",\"title\":\"Dentist\",\"start\":\"2026-11-30T09:00:00\"}]}\n";
+        assert_eq!(calendar_event_lines(empty).unwrap(), Vec::<String>::new());
+        assert!(calendar_event_lines("Done \u{2014} Calendar\naccepted: False, settled: True\n").is_err(), "a refused act is not an empty calendar");
+
+        // E.CAL2: on 16 Oct the 18:00 event is today's, whatever its title says.
+        let on_16 = chrono::NaiveDate::from_ymd_opt(2026, 10, 16).unwrap();
+        let three = r#"[{"title":"Trip reminder - Dallas tomorrow","start":"2026-10-16T18:00:00","is_all_day":false},{"title":"Dentist","start":"2026-10-17T09:00:00","is_all_day":false},{"title":"Holiday","start":"2026-10-19T00:00:00","is_all_day":true}]"#;
+        assert_eq!(
+            calendar_event_lines_on(three, on_16).unwrap(),
+            vec![
+                "today 18:00: \"Trip reminder - Dallas tomorrow\" -- its title says \"tomorrow\", but the event itself is today".to_string(),
+                "tomorrow 09:00: \"Dentist\"".to_string(),
+                "Mon 19 Oct: \"Holiday\"".to_string(),
+            ]
+        );
+        // E.CAL2b: a title whose word is its day needs no note.
+        let agree = r#"[{"title":"Dentist tomorrow","start":"2026-10-17T09:00:00","is_all_day":false},{"title":"Dinner tonight","start":"2026-10-16T19:00:00","is_all_day":false}]"#;
+        assert_eq!(
+            calendar_event_lines_on(agree, on_16).unwrap(),
+            vec!["tomorrow 09:00: \"Dentist tomorrow\"".to_string(), "today 19:00: \"Dinner tonight\"".to_string()]
+        );
     }
 }

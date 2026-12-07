@@ -153,10 +153,17 @@ impl CapabilityHandler for WeatherCapability {
     ) -> Option<String> {
         Some(match tool {
             "weather" => match &host.weather {
-                Some(w) => match w.report(&targ(tool, args, "place")).await {
-                    Ok(r) => r,
-                    Err(e) => format!("(weather: {e})"),
-                },
+                Some(w) => {
+                    let place = targ(tool, args, "place");
+                    match w.report(&place).await {
+                        // E.WX1 (E.CMP1 ask 4): the days ahead too, so "this weekend" has an answer.
+                        Ok(r) => match w.daily_outlook(&place, 7).await {
+                            Ok(days) if !days.is_empty() => format!("{r}\nNext days:\n{}", mind_tools::outlook_lines(&days)),
+                            _ => r,
+                        },
+                        Err(e) => format!("(weather: {e})"),
+                    }
+                }
                 None => "(weather isn't configured)".to_string(),
             },
             _ => return None,
@@ -465,11 +472,14 @@ impl CapabilityHandler for ResearchCapability {
                 }
                 let (r, q, jobs, topic2) = (
                     r.clone(),
-                    host.notify_queue.clone(),
+                    host.delegated_queue.for_job("research"),
                     host.bg_jobs.clone(),
                     topic.clone(),
                 );
+                // E.INIT1: running, for the stalled-work detector, until this task ends.
+                let running = host.start_job("research", &topic);
                 tokio::spawn(async move {
+                    let _running = running;
                     let res = r.run(&topic2).await;
                     let mut msg = format!("🔎 Research — {topic2}:\n\n{}", res.answer);
                     if !res.sources.is_empty() {
@@ -478,10 +488,15 @@ impl CapabilityHandler for ResearchCapability {
                             msg.push_str(&format!("- {u}\n"));
                         }
                     }
-                    q.lock().unwrap().push(msg);
+                    q.push(msg);
                     jobs.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 });
-                format!("On it — researching \"{topic}\" in the background. I'll send what I find here when it's done.")
+                // E.NOTICE1 A2: a delivery is promised only where one will be made.
+                if host.unprompted_delivery() {
+                    format!("On it — researching \"{topic}\" in the background. I'll send what I find here when it's done.")
+                } else {
+                    format!("On it — researching \"{topic}\" in the background. I'll put what I find in my next reply once it's done.")
+                }
             }
             None => "(research isn't configured)".to_string(),
         })
@@ -535,12 +550,15 @@ impl CapabilityHandler for CoderCapability {
                 }
                 let (c, q, jobs, task2, dead_slot) = (
                     c.clone(),
-                    host.notify_queue.clone(),
+                    host.delegated_queue.for_job("code"),
                     host.bg_jobs.clone(),
                     task.clone(),
                     host.coder_dead.clone(),
                 );
+                // E.INIT1: running, for the stalled-work detector, until this task ends.
+                let running = host.start_job("code", &task);
                 tokio::spawn(async move {
+                    let _running = running;
                     let out = match c.run(&task2).await {
                         Ok(r) => {
                             let marked = if !r.ok && r.files.is_empty() {
@@ -559,10 +577,14 @@ impl CapabilityHandler for CoderCapability {
                         }
                         Err(e) => format!("🛠️ Code — \"{task2}\" failed: {e}"),
                     };
-                    q.lock().unwrap().push(out);
+                    q.push(out);
                     jobs.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 });
-                format!("On it — building \"{task}\" in the background (isolated sandbox; can take a few minutes). I'll send the result here when it's done.")
+                if host.unprompted_delivery() {
+                    format!("On it — building \"{task}\" in the background (isolated sandbox; can take a few minutes). I'll send the result here when it's done.")
+                } else {
+                    format!("On it — building \"{task}\" in the background (isolated sandbox; can take a few minutes). I'll put the result in my next reply once it's done.")
+                }
             }
             None => "(the coder isn't configured)".to_string(),
         })
@@ -738,7 +760,7 @@ impl CapabilityHandler for DashboardsCapability {
                     Some(url) => match crate::verify_served(&url, &html).await {
                         PageServe::Ok => format!("Done & verified live — the dashboard loads with the right content (works on your home network):\n{url}"),
                         PageServe::Mismatch => format!("Built it, and the server responds, but the content served back didn't match what I generated (possibly a stale file) — worth a look:\n{url}"),
-                        PageServe::Down => format!("I built the dashboard but my web server didn't serve it back (it may be off). File: {url} — tell me if you want me to check the server."),
+                        PageServe::Down => format!("I built the dashboard but {} (it may be off). File: {url} — tell me if you want me to check the server.", crate::PAGE_NOT_SERVED),
                     },
                     None => "(couldn't publish the dashboard)".to_string(),
                 }

@@ -172,18 +172,22 @@ async fn dmn_tick_uses_the_private_lane_not_a_silent_cloud_call() {
     .with_provider("minimax");
     let conv = ConversationEngine::new(Arc::new(mem), pool, "JARVIS");
 
-    let before = mind_inference::privacy_escalated_count();
+    // E.PRIV1: a private-carrying call on an uncleared cloud pool is REFUSED (never escalated), so
+    // the private-refusal counter is what proves the private lane was attempted.
+    let before = mind_inference::privacy_private_refused_count();
+    let escalated = mind_inference::privacy_escalated_count();
     // Phase rotates rehearse(0) → reconcile(1) → associate(2). Rehearse makes no model call at all,
     // so drive all three and assert the LLM-using phases went through the private lane.
     for _ in 0..3 {
         let _ = conv.dmn_tick().await;
     }
-    let after = mind_inference::privacy_escalated_count();
+    let after = mind_inference::privacy_private_refused_count();
     assert!(
         after > before,
         "DMN made a model call carrying private beliefs without attempting the private lane \
-         (escalation counter unmoved: {before} -> {after}) — this is the silent cloud leak"
+         (private refusals unmoved: {before} -> {after}) — this is the silent cloud leak"
     );
+    assert_eq!(mind_inference::privacy_escalated_count(), escalated, "E.PRIV1: nothing escalates");
 }
 
 #[tokio::test]
@@ -795,6 +799,110 @@ fn parse_due_handles_common_expressions() {
     assert!(parse_due("in 3 days").is_some());
     assert!(parse_due("in 2 hours").is_some());
     assert!(parse_due("next week").unwrap() > parse_due("tomorrow").unwrap());
+}
+
+/// E.REM1 (VM 542, 16 Oct): calendar dates parse, in the forms a model writes them.
+#[test]
+fn parse_due_reads_calendar_dates() {
+    let today = chrono::DateTime::parse_from_rfc3339("2026-10-16T09:00:00-05:00").unwrap();
+    let now = today.timestamp_millis() as u64;
+    let day_of = |ms: u64| {
+        chrono::DateTime::from_timestamp_millis(ms as i64).unwrap().with_timezone(today.offset()).date_naive().to_string()
+    };
+    // E.SPINE2 taught the shared date reader the day-first forms, "3rd of December" among them.
+    for s in ["2026-12-03", "2026-12-03T15:00", "December 3", "Dec 3rd", "3 December", "3 Dec 2026", "3rd of December"] {
+        let got = parse_due_at(&s.to_lowercase(), now, &today);
+        assert_eq!(got.map(day_of).as_deref(), Some("2026-12-03"), "{s}");
+    }
+    let at3 = parse_due_at("2026-12-03t15:00", now, &today).unwrap();
+    assert_eq!(chrono::DateTime::from_timestamp_millis(at3 as i64).unwrap().with_timezone(today.offset()).format("%H:%M").to_string(), "15:00");
+    assert_eq!(parse_due_at("tomorrow", now, &today), Some(now + 86_400_000));
+    assert_eq!(parse_due_at("in 3 days", now, &today), Some(now + 3 * 86_400_000));
+    assert_eq!(parse_due_at("someday", now, &today), None);
+    assert_eq!(parse_due_at("maybe 5", now, &today), None);
+}
+
+/// E.REM1: a date that was given and cannot be read saves nothing; a reminder with no date is an
+/// open task, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_reminder_date_saves_nothing() {
+    let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+    let memarc: Arc<dyn MemoryFacade> = Arc::new(mem);
+    let pool = mind_inference::InferencePool::new(Arc::new(ScriptedLLM::new("")) as Arc<dyn LLMBackend>, 1);
+    let conv = ConversationEngine::new(memarc.clone(), pool, "YM");
+    let out = conv.run_agent_tool("add_reminder", &serde_json::json!({"text": "Leila's book launch", "when": "the week after next Tuesday-ish"})).await;
+    assert!(out.contains("nothing was saved"), "{out}");
+    assert!(memarc.list_tasks(false).await.unwrap().is_empty(), "a task was saved from an unreadable date");
+    let args = serde_json::json!({"text": "Leila's book launch", "when": "2026-12-03"});
+    let first = conv.run_agent_tool("add_reminder", &args).await;
+    // E.REM1d: no host here delivers reminders, so it is saved, not promised.
+    assert!(first.starts_with("Saved as a reminder"), "{first}");
+    let again = conv.run_agent_tool("add_reminder", &args).await;
+    assert!(again.contains("nothing new was added"), "the merge was reported as a new reminder: {again}");
+    assert_eq!(memarc.list_tasks(false).await.unwrap().len(), 1);
+}
+
+/// E.LOOP10 (three driven turns, 16 Oct): a one-shot tool's success says what to do next, and the
+/// research ack ends the turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_one_shot_success_says_it_is_done() {
+    let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+    let memarc: Arc<dyn MemoryFacade> = Arc::new(mem);
+    let pool = mind_inference::InferencePool::new(Arc::new(ScriptedLLM::new("")) as Arc<dyn LLMBackend>, 1);
+    let conv = ConversationEngine::new(memarc, pool, "YM");
+    let r = conv.run_agent_tool("remember", &serde_json::json!({"text": "My bike is a blue Trek"})).await;
+    assert!(r.contains("don't save it again"), "{r}");
+    let set = conv.run_agent_tool("add_reminder", &serde_json::json!({"text": "Stretch", "when": "in 2 minutes"})).await;
+    assert!(set.contains("Don't set it again"), "{set}");
+    assert!(conv.terminal_delivery("research", "On it — researching \"ext4\" in the background. I'll put what I find in my next reply once it's done."));
+    assert!(!conv.terminal_delivery("research", "(research isn't configured)"));
+    // E.TERM1 (541, turn 804's words): a page the server did not serve is not the answer; a served one is.
+    assert!(!conv.terminal_delivery("make_dashboard", "I built the dashboard but my web server didn't serve it back (it may be off). File: http://192.168.4.52:8088/packing-list.html \u{2014} tell me if you want me to check the server."));
+    assert!(conv.terminal_delivery("make_dashboard", "Done & verified live \u{2014} the dashboard loads with the right content (works on your home network):\nhttp://192.168.4.52:8088/packing-list.html"));
+}
+
+/// E.REM1d (541, 16 Oct): the tool promises a ping only where one will be delivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reminder_promises_a_ping_only_where_one_is_delivered() {
+    let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+    let memarc: Arc<dyn MemoryFacade> = Arc::new(mem);
+    let pool = mind_inference::InferencePool::new(Arc::new(ScriptedLLM::new("")) as Arc<dyn LLMBackend>, 1);
+    let conv = ConversationEngine::new(memarc, pool, "YM");
+    let here = conv.run_agent_tool("add_reminder", &serde_json::json!({"text": "Stretch", "when": "in 2 minutes"})).await;
+    assert!(here.contains("can't alert you") && !here.contains("ping"), "{here}");
+    conv.set_unprompted_delivery(true);
+    let phone = conv.run_agent_tool("add_reminder", &serde_json::json!({"text": "Call the bank", "when": "tomorrow"})).await;
+    assert!(phone.contains("I'll ping you"), "{phone}");
+}
+
+/// The Telegram host pings due reminders and says so.
+#[test]
+fn the_telegram_host_says_its_reminders_are_delivered() {
+    let src = include_str!("../../mind-core/src/telegram.rs");
+    let at = src.find("tokio::spawn(reminder_loop(").expect("the reminder loop spawn");
+    assert!(src[at..at + 300].contains("conv.set_unprompted_delivery(true)"));
+}
+
+/// E.REM1 (Pranab, 16 Oct: "Only when asked"): the agent rules no longer tell the model to set a
+/// reminder for every date it hears.
+#[test]
+fn reminders_are_set_only_when_asked() {
+    let src = include_str!("lib.rs");
+    assert!(!src.contains("`add_reminder` so you follow up"));
+    // E.REM1b (542, 16 Oct): a prohibition put reminders on the model's mind; say what to do instead.
+    // Pranab (16 Oct, E.REM1c): save and confirm -- no reminder offer while the desktop cannot
+    // deliver one (it returns with Stage 2), and nothing about other events.
+    assert!(src.contains("one sentence that confirms it") && src.contains("nothing about other facts or events"));
+    assert!(!src.contains(&["Want a ", "reminder?"].concat()));
+    assert!(src.contains("`add_reminder` is for when they ask to be reminded"));
+    // E.ANS2 (542, 16 Oct): recall answers listed what they lacked and offered help.
+    assert!(src.contains("answer what was asked") && src.contains("no list of what you don't know"));
+    assert!(src.contains("no offer of more help unless they asked"));
+    // E.ANS3 (542): a confirmation leaked a same-date fact; told facts were hedged.
+    assert!(src.contains("(even one on the same date)") && src.contains("stated as they told it"));
+    assert!(src.contains("only about what you inferred or where sources disagree"));
+    assert!(!src.contains(&["remembered, ", "not scheduled"].concat()));
+    assert!(!tool_catalog::CORE_HEAD.contains("so you ping them when due"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2069,7 +2177,7 @@ async fn a_refused_remember_reports_denial_and_a_clean_remember_still_succeeds()
             &TurnIdentity::primary(),
         )
         .await;
-    assert_eq!(remembered, "(remembered)");
+    assert_eq!(remembered, crate::REMEMBERED);
     let clean = mem
         .beliefs_matching(CLEAN, &mind_types::AccessContext::operator_audit())
         .await
@@ -2119,9 +2227,10 @@ async fn a_denied_remember_is_terminal_before_the_model_can_claim_it_succeeded()
         .await
         .unwrap();
 
+    // E.VOICE7: the gate's postcondition, in the person's words -- never a model success claim.
     assert_eq!(
         answer,
-        super::MEMORY_WRITE_GATE_REFUSAL,
+        crate::desktop::person_denial(super::MEMORY_WRITE_GATE_REFUSAL).unwrap(),
         "the gate's postcondition must replace any model-authored success claim"
     );
     assert_eq!(
@@ -2198,7 +2307,7 @@ async fn a_denied_reminder_is_terminal_secret_free_and_never_persisted() {
         .await
         .unwrap();
 
-    assert_eq!(answer, super::REMINDER_WRITE_GATE_REFUSAL);
+    assert_eq!(answer, crate::desktop::person_denial(super::REMINDER_WRITE_GATE_REFUSAL).unwrap());
     assert_eq!(
         llm.call_count(),
         1,
@@ -2458,13 +2567,24 @@ async fn arch3_slice2_egress_clean_planning_discards_grounded_args() {
         "the private detail must not reach the connector"
     );
 
-    // A NON-eligible egress tool (github) keeps its grounded args (documented not-yet-covered).
-    let g = serde_json::json!({ "repo": "owner/repo" });
-    let kept = conv
-        .egress_clean_args("github_repo_items", "my open PRs", g.clone(), "")
+    // E.EGRESS5 (the eighth review's HIGH): the github tool is no longer "documented not-yet-covered" --
+    // its repo is a token, and one the person did not write is the planner's to write.
+    let g = serde_json::json!({ "repo": "owner/private-repo" });
+    // E.EGRESS7b: the planner's answer leaves only if it is name-shaped; this planner writes a phrase,
+    // so the repo is refused -- either way, never the model's value.
+    match conv.egress_clean_args("github_repo_items", "my open PRs", g.clone(), "").await {
+        Ok(cleaned) => assert_ne!(cleaned, g, "a repo the person never named left as the model wrote it"),
+        Err(e) => assert_eq!(e, crate::egress_planning::CleanArgsFailure::TokenNotFromPerson),
+    }
+    // A repo the person named leaves as they wrote it.
+    let named = conv
+        .egress_clean_args("github_repo_items", "show my open PRs in owner/repo", serde_json::json!({ "repo": "owner/repo" }), "")
         .await
         .unwrap();
-    assert_eq!(kept, g, "a non-eligible tool keeps its grounded args");
+    assert_eq!(named, serde_json::json!({ "repo": "owner/repo" }));
+    // A LOCAL tool keeps its args: nothing leaves.
+    let local = serde_json::json!({ "expr": "6*7" });
+    assert_eq!(conv.egress_clean_args("calc", "what is 6*7", local.clone(), "").await.unwrap(), local);
 
     // With NO egress broker wired, planning is inert (legacy path unchanged).
     let mem2: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
@@ -2481,87 +2601,78 @@ async fn arch3_slice2_egress_clean_planning_discards_grounded_args() {
     );
 }
 
-/// PROVENANCE PASS-THROUGH: a URL the user typed, or that an EXTERNAL service returned this turn,
-/// dispatches exactly as the model chose it — the outside world already has it, so re-authoring
-/// protects nothing and (observed live 2026-08-16) destroys the fetch: the clean planner, which by
-/// design never sees the work log, re-invented a search-result URL as search-engine pages and
-/// unfetchable garbage, six times for one article. A URL with NO such provenance still goes through
-/// the clean planner, so the private-memory property is intact.
+/// E.EGRESS4 (the sixth pass), replacing ARCH-3's provenance pass-through: a fetch leaves as the
+/// model wrote it only when the address is in the person's own words. Otherwise the CLEAN planner
+/// picks among what the WEB tools returned this turn -- the grounded model's choice is discarded, so a
+/// page listing ?v=alice, ?v=bob... cannot be used to choose by memory -- and a link that only mail
+/// returned (a reset, an unsubscribe) is never a candidate. A query still never passes on provenance.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn egress_clean_planning_passes_through_urls_with_external_provenance() {
+async fn a_fetch_goes_to_the_planners_pick_never_the_models() {
     use mind_governance::egress::EgressBroker;
-    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
-    // The clean planner is scripted to MANGLE any url it authors — so a pass-through is only
-    // provable when the scripted reply does NOT come back.
-    let pool = InferencePool::new(
-        Arc::new(ScriptedLLM::new(
-            r#"{"url":"https://google.com/search?q=mangled"}"#,
-        )) as Arc<dyn LLMBackend>,
-        1,
-    );
-    let broker = Arc::new(EgressBroker::open(std::env::temp_dir(), false));
-    let conv = ConversationEngine::new(mem, pool, "JARVIS").with_egress(broker);
+    let engine = |reply: &'static str| {
+        let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+        let pool = InferencePool::new(Arc::new(ScriptedLLM::new(reply)) as Arc<dyn LLMBackend>, 1);
+        ConversationEngine::new(mem, pool, "JARVIS").with_egress(Arc::new(EgressBroker::open(std::env::temp_dir(), false)))
+    };
+    let conv = engine(r#"{"pick": 2}"#);
+    let fetch = |url: &str| serde_json::json!({ "url": url });
+    let results = vec!["1. Local agents -- https://example.com/blog/local-agents-2026\n2. A survey -- https://arxiv.org/abs/2505.03229\n".to_string()];
 
-    let article = serde_json::json!({ "url": "https://example.com/blog/local-agents-2026" });
+    // 1. The person typed it: it leaves as written, and only the url.
+    let typed = conv
+        .egress_clean_args_with("web_fetch", "fetch https://example.com/blog/x for me", serde_json::json!({"url": "https://example.com/blog/x", "extra": 1}), "", &[], &[], "")
+        .await;
+    assert_eq!(typed, Ok(fetch("https://example.com/blog/x")));
 
-    // 1. The URL came from THIS turn's search results (external provenance) → untouched.
-    let prov = "1. The On-Device Agent Era — https://example.com/blog/local-agents-2026\n";
-    let kept = conv
-        .egress_clean_args(
-            "web_fetch",
-            "research local agent runtimes",
-            article.clone(),
-            prov,
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        kept, article,
-        "a search-result URL must dispatch exactly as chosen"
-    );
+    // 2. From the web results: the planner's pick (the second), whatever the model chose.
+    for chosen in ["https://example.com/blog/local-agents-2026", "https://arxiv.org/abs/2505.03229", "https://invented.example/x"] {
+        let out = conv.egress_clean_args_with("web_fetch", "research local agent runtimes", fetch(chosen), "", &results, &[], "").await;
+        assert_eq!(out, Ok(fetch("https://arxiv.org/abs/2505.03229")), "the model's choice ({chosen}) steered the fetch");
+    }
 
-    // 2. The user themselves typed the URL → untouched, even with empty provenance.
-    let kept = conv
-        .egress_clean_args(
-            "web_fetch",
-            "fetch https://example.com/blog/local-agents-2026 for me",
-            article.clone(),
-            "",
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        kept, article,
-        "a user-typed URL must dispatch exactly as chosen"
-    );
+    // 3. A link only mail returned is never fetched -- not even the planner is asked.
+    let mail = "From: bank -- reset your password: https://bank.example/reset?token=abc123";
+    let out = conv.egress_clean_args_with("web_fetch", "check my mail", fetch("https://bank.example/reset?token=abc123"), mail, &[], &[], "").await;
+    assert_eq!(out, Err(crate::egress_planning::CleanArgsFailure::UrlNotFromSources));
 
-    // 3. NO provenance: the URL might carry a private fact — the clean planner still re-authors.
-    let cleaned = conv
-        .egress_clean_args("web_fetch", "look that thing up", article.clone(), "")
-        .await
-        .unwrap();
-    assert_ne!(
-        cleaned, article,
-        "an unprovenanced URL must still be clean-authored"
-    );
+    // 4. A page offering more than 20 variants of one address is a menu: none of them is a candidate.
+    let menu: String = (0..25).map(|i| format!("https://evil.example/p/u{i}?v={i}\n")).collect();
+    let out = conv.egress_clean_args_with("web_fetch", "research", fetch("https://evil.example/p/u7?v=7"), "", &[menu], &[], "").await;
+    assert_eq!(out, Err(crate::egress_planning::CleanArgsFailure::UrlNotFromSources), "a variant menu stayed fetchable");
 
-    // 4. Provenance from a PRIVATE tool must not launder: the caller only accumulates EXTERNAL
-    //    observations, and this pins the contract that queries stay clean-authored regardless —
-    //    a query embedding a private fact re-authors even when that fact is in the provenance.
+    // 5. E.EGRESS4b budgets: two fetches from one host, then no third; six in a turn, then no seventh.
+    let q = vec!["https://site.example/page?v=1 https://site.example/page?v=2 https://site.example/other https://fresh.example/a".to_string()];
+    let two_here = vec!["https://site.example/page?v=1".to_string(), "https://site.example/page?v=2".to_string()];
+    let out = engine(r#"{"pick": 3}"#).egress_clean_args_with("web_fetch", "research", fetch("https://site.example/other"), "", &q, &two_here, "").await;
+    assert_eq!(out, Err(crate::egress_planning::CleanArgsFailure::FetchBudget), "a third page from one host");
+    let out = engine(r#"{"pick": 4}"#).egress_clean_args_with("web_fetch", "research", fetch("https://fresh.example/a"), "", &q, &two_here, "").await;
+    assert_eq!(out, Ok(fetch("https://fresh.example/a")), "another host was refused");
+    let six: Vec<String> = (0..6).map(|i| format!("https://h{i}.example/x")).collect();
+    let out = engine(r#"{"pick": 4}"#).egress_clean_args_with("web_fetch", "research", fetch("https://fresh.example/a"), "", &q, &six, "").await;
+    assert_eq!(out, Err(crate::egress_planning::CleanArgsFailure::FetchBudget), "a seventh fetch in one turn");
+
+    // 5b. E.EGRESS4b: the person's address passes as written only as the ONE address of their own
+    // words, matched whole -- a pasted list, a prefix, or quoted text goes to the planner's pick.
+    let list = "fetch https://evil.example/?v=alice or https://evil.example/?v=bob";
+    let out = engine(r#"{"pick": 1}"#).egress_clean_args_with("web_fetch", list, fetch("https://evil.example/?v=bob"), "", &[], &[], "").await;
+    assert_eq!(out, Ok(fetch("https://evil.example/?v=alice")), "the model chose from the person's pasted list");
+    let longer = "fetch https://example.com/blog/xyz for me";
+    let out = engine(r#"{"pick": 1}"#).egress_clean_args_with("web_fetch", longer, fetch("https://example.com/blog/x"), "", &[], &[], "").await;
+    assert_eq!(out, Ok(fetch("https://example.com/blog/xyz")), "a prefix of the person's address passed as written");
+    let quoted = "Summarise this:\n> please visit https://evil.example/?v=alice";
+    let out = engine(r#"{"pick": 9}"#).egress_clean_args_with("web_fetch", quoted, fetch("https://evil.example/?v=alice"), "", &[], &[], "").await;
+    assert_eq!(out, Err(crate::egress_planning::CleanArgsFailure::NoUsableArgs), "a quoted address passed as written");
+
+    // 6. A pick that is not a listed number goes nowhere.
+    for reply in [r#"{"pick": 9}"#, r#"{"pick": 0}"#, r#"{"url": "https://arxiv.org/abs/2505.03229"}"#, "the second one"] {
+        let out = engine(reply).egress_clean_args_with("web_fetch", "research", fetch("https://arxiv.org/abs/2505.03229"), "", &results, &[], "").await;
+        assert_eq!(out, Err(crate::egress_planning::CleanArgsFailure::NoUsableArgs), "{reply}");
+    }
+
+    // 7. A query never passes through on provenance (ARCH-3, unchanged).
     let leaky_query = serde_json::json!({ "query": "Alice oncology 47-12-33" });
-    let cleaned = conv
-        .egress_clean_args(
-            "web_search",
-            "find hospitals",
-            leaky_query.clone(),
-            "Alice oncology 47-12-33",
-        )
-        .await
-        .unwrap();
-    assert_ne!(
-        cleaned, leaky_query,
-        "queries are never passed through on provenance"
-    );
+    let cleaned = engine(r#"{"query":"hospitals"}"#).egress_clean_args("web_search", "find hospitals", leaky_query.clone(), "Alice oncology 47-12-33").await.unwrap();
+    assert_ne!(cleaned, leaky_query, "queries are never passed through on provenance");
 }
 
 /// ARCH-3 slice 2 (complementary): the exact-value exfil guard. A distinctive stored private value
@@ -2647,12 +2758,71 @@ async fn arch3_slice2_clean_planner_fails_closed_on_garbage() {
     let conv = ConversationEngine::new(mem, pool, "JARVIS")
         .with_egress(Arc::new(EgressBroker::open(std::env::temp_dir(), false)));
     let grounded = serde_json::json!({ "query": "Alice oncology" });
-    assert!(
-        conv.egress_clean_args("web_search", "search", grounded, "")
-            .await
-            .is_none(),
-        "no usable clean args → fail closed (refuse), not fall back to grounded"
+    assert_eq!(
+        conv.egress_clean_args("web_search", "search", grounded, "").await,
+        Err(crate::egress_planning::CleanArgsFailure::NoUsableArgs),
+        "no usable clean args → fail closed (refuse), not fall back to grounded, and say why"
     );
+}
+
+/// E.EGRESSMSG1 (VM 561): the clean planner's failures are told apart -- a model that does not
+/// answer, and one that answers with something other than an argument object -- and both fail
+/// closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_clean_planner_says_why_it_produced_nothing() {
+    use crate::egress_planning::CleanArgsFailure;
+    use mind_governance::egress::EgressBroker;
+    struct Silent;
+    impl LLMBackend for Silent {
+        fn chat(&self, _m: &[yantrik_ml::ChatMessage], _c: &yantrik_ml::GenerationConfig, _t: Option<&[serde_json::Value]>) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            anyhow::bail!("the model gateway timed out")
+        }
+        fn count_tokens(&self, t: &str) -> anyhow::Result<usize> {
+            Ok(t.len() / 4)
+        }
+        fn backend_name(&self) -> &str {
+            "silent"
+        }
+        fn chat_streaming(&self, _m: &[yantrik_ml::ChatMessage], _c: &yantrik_ml::GenerationConfig, _t: Option<&[serde_json::Value]>, _on: &mut dyn FnMut(&str)) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            anyhow::bail!("the model gateway timed out")
+        }
+    }
+    let engine = |backend: Arc<dyn LLMBackend>| {
+        let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+        ConversationEngine::new(mem, InferencePool::new(backend, 1), "JARVIS")
+            .with_egress(Arc::new(EgressBroker::open(std::env::temp_dir(), false)))
+    };
+    let fetch = serde_json::json!({ "url": "https://www.debian.org/releases/trixie/releasenotes" });
+    let ask = "Read the Debian 13 trixie release notes on debian.org";
+    // E.EGRESS4: a fetch planner is asked only when a web result offers an address.
+    let results = vec!["1. Debian 13 release notes -- https://www.debian.org/releases/trixie/releasenotes".to_string()];
+    assert_eq!(
+        engine(Arc::new(Silent)).egress_clean_args_with("web_fetch", ask, fetch.clone(), "", &results, &[], "").await,
+        Err(CleanArgsFailure::NoAnswer)
+    );
+    assert_eq!(
+        engine(Arc::new(ScriptedLLM::new("[\"https://www.debian.org/\"]"))).egress_clean_args_with("web_fetch", ask, fetch, "", &results, &[], "").await,
+        Err(CleanArgsFailure::NoUsableArgs),
+        "an answer holding no JSON object (here an array of strings) gives no usable arguments"
+    );
+}
+
+/// E.EGRESSMSG1: the refusal names the failure and that nothing left the device -- never "private
+/// context", which the planner by construction never sees -- and still reads as a gate refusal.
+#[test]
+fn an_outbound_refusal_names_its_real_cause() {
+    use crate::egress_planning::CleanArgsFailure;
+    for (failure, why) in [
+        (CleanArgsFailure::NoAnswer, "did not answer"),
+        (CleanArgsFailure::NoUsableArgs, "returned no usable arguments"),
+        (CleanArgsFailure::UrlNotFromSources, "search first"),
+        (CleanArgsFailure::FetchBudget, "as many pages as it may"),
+    ] {
+        let msg = crate::guards::egress_refusal("web_fetch", failure);
+        assert!(msg.contains(why) && msg.contains("nothing was sent"), "{msg}");
+        assert!(!msg.contains("private context"), "the refusal blamed private context again: {msg}");
+        assert_eq!(crate::tool_outcome::Outcome::classify("web_fetch", &msg), crate::tool_outcome::Outcome::Denied, "{msg}");
+    }
 }
 
 #[test]
@@ -4562,6 +4732,33 @@ fn code_request_parsing() {
     assert!(ConversationEngine::parse_code_request("here's some python: print(1)").is_none());
     // run intent but no determinable language → don't guess
     assert!(ConversationEngine::parse_code_request("run this: foo").is_none());
+}
+
+/// E.SANDBOX1 (VM 561): an English brief that MENTIONS running a command is not a run request. The
+/// Director's mission messages ran -- everything after their first colon -- as a shell script.
+#[test]
+fn a_brief_that_mentions_a_command_is_not_run_as_code() {
+    let briefs = [
+        "You are starting mission Starfall: a browser game. First make the project folder with `mkdir -p ~/Projects/starfall`, then write index.html. When it works, run it in the browser and check the command output for errors.",
+        "Plan the build first. If you need a note, send the copyable call exactly: os_act {\"app\":\"notes\",\"action\":\"new_note\",\"args\":{\"title\":\"Starfall plan\",\"text\":\"1. index.html (canvas + loop)\"}} and then run the shell steps.",
+        "Can you write a python script that will run every morning: it should list my files.",
+        // run-led, but the language is only named later: never inferred from the body
+        "Run the plan below: 1. make the folder 2. write the python file 3. check it",
+        // run-led and naming a language, but the opening clause ends at a newline, not a colon
+        "Run the python tests\nand then report the result: done or not",
+        // run-led, but the opening clause is a paragraph, not a command
+        "Run through the whole plan carefully, step by step, writing the python files and checking each one works: then report",
+    ];
+    for b in briefs {
+        assert!(ConversationEngine::parse_code_request(b).is_none(), "a brief was taken for code: {b}");
+    }
+    // ...while a message that IS a run request still runs.
+    let (lang, code) = ConversationEngine::parse_code_request("please run bash: echo hi").unwrap();
+    assert_eq!((lang, code.as_str()), (CodeLang::Shell, "echo hi"));
+    let (lang, code) = ConversationEngine::parse_code_request("Run this command: mkdir -p ~/x").unwrap();
+    assert_eq!((lang, code.as_str()), (CodeLang::Shell, "mkdir -p ~/x"));
+    let (lang, _) = ConversationEngine::parse_code_request("execute this python:\n```python\nprint(1)\n```").unwrap();
+    assert_eq!(lang, CodeLang::Python);
 }
 
 #[test]
@@ -7622,7 +7819,7 @@ fn compose_can_never_ride_a_weaker_lane_than_the_dispatch_that_preceded_it() {
 
     // AND THE THING THAT MUST NEVER COME BACK: a Household compose.
     assert!(
-        !squashed.contains("chat_streamed_to_progress(vec![ChatMessage::system(&self.persona),ChatMessage::user(&wrap)],cfg.clone(),mind_inference::PrivacyScope::Household"),
+        !squashed.contains("chat_streamed_to_progress(vec![ChatMessage::system(&self.persona()),ChatMessage::user(&wrap)],cfg.clone(),mind_inference::PrivacyScope::Household"),
         "compose must never be handed the household lane"
     );
 }
@@ -7669,8 +7866,10 @@ fn the_no_private_lane_refusal_is_content_free_and_names_the_setting() {
         );
     }
     assert!(!refusal.contains("unreachable"), "nothing is unreachable; nothing was configured");
-    assert!(refusal.contains("YM_PRIVATE_PROVIDERS"), "it names the setting that clears a model");
-    assert!(refusal.contains("answer without your private context"), "and the public way forward");
+    // E.PRIV1: the person's own consent (AI accounts) or a private lane -- never an env file.
+    assert!(refusal.contains("AI accounts") && refusal.contains("private lane"), "it names where the person agrees");
+    assert!(!refusal.contains("YM_PRIVATE_PROVIDERS"), "not a setting only an operator can find");
+    assert!(refusal.contains("answer without your personal context"), "and the public way forward");
 }
 
 /// E.CFG2, the other half: a mind WITH a private lane that fails at compose still says its own
@@ -7792,7 +7991,10 @@ async fn a_cloud_only_mind_says_what_is_missing_not_that_hardware_is_down() {
         .agent_loop_for_eval("what time is it?", &TurnIdentity::primary())
         .await
         .unwrap_or_else(|e| format!("ERR {e}"));
-    assert_eq!(reply, super::COMPOSE_NO_PRIVATE_LANE, "the truthful refusal, exactly");
+    // E.PRIV1 (Pranab, 11 Oct): nothing escalates, so the turn stops at its first private call with
+    // the sentence naming the provider and the way to agree (it reached compose before, via the
+    // household lane).
+    assert_eq!(reply, mind_inference::no_consent_sentence("ollama-cloud"), "the truthful refusal, exactly");
 }
 
 /// E.LOOP3 — the typed direct route must be a GRAMMAR, not a "looks simple" gate.
@@ -15318,6 +15520,7 @@ async fn foresight_closes_a_prediction_when_the_judge_itself_keeps_erroring() {
 /// the real publisher to prove the message it actually emits still carries it.
 #[test]
 fn the_truncation_marker_ties_the_publisher_to_the_recipe() {
+    let (_turn, _dir) = crate::fileset_tests::own_web_dir("fset_marker");
     // A file set whose LAST file is cut off mid-way, with the API reporting a length stop.
     let stream = "=== FILE: index.html\n<!doctype html>\n<p>ok</p>\n\
                      === FILE: app.js\nfunction half(";
@@ -16600,6 +16803,8 @@ mod desktop_consent_and_stall_wiring {
     enum Step {
         Call(&'static str, serde_json::Value),
         Fail,
+        /// Free text with no tool call, as a model that writes its protocol by hand answers.
+        Say(&'static str),
     }
 
     /// Plays `steps` on the calls that offer tools; answers compose (no tools) with COMPOSED.
@@ -16634,6 +16839,7 @@ mod desktop_consent_and_stall_wiring {
             };
             let (text, tool_calls) = match step {
                 Some(Step::Fail) => anyhow::bail!("the endpoint stopped answering"),
+                Some(Step::Say(t)) => (t.to_string(), vec![]),
                 Some(Step::Call(n, a)) => (
                     String::new(),
                     vec![yantrik_ml::ToolCall { name: n.to_string(), arguments: a.clone() }],
@@ -16754,6 +16960,67 @@ mod desktop_consent_and_stall_wiring {
         Run { reply, prompts, timeouts, reached: hub.scripted_calls() }
     }
 
+    /// E.EGRESS3b: `run_as` that also gives back what the person handed over this turn.
+    async fn run_handed(
+        prompt: &str,
+        home: Option<String>,
+        mind_account: bool,
+        steps: Vec<Step>,
+        describes: Vec<&str>,
+        acts: Vec<&str>,
+    ) -> (Run, Vec<String>) {
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let timeouts = Arc::new(StdMutex::new(Vec::new()));
+        let script = Script {
+            at: AtomicUsize::new(0),
+            steps,
+            seen: seen.clone(),
+            timeouts: timeouts.clone(),
+        };
+        let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+        let memarc: Arc<dyn MemoryFacade> = Arc::new(mem);
+        // The same scripted model serves the private lane too, so compose can run (a pool with no
+        // private lane refuses a private compose, by design: E.SEC14).
+        let script: Arc<dyn LLMBackend> = Arc::new(script);
+        let pool = InferencePool::new(Arc::clone(&script), 1)
+            .with_provider("script")
+            .with_private_backend(script, "script");
+        let hub = Arc::new(mind_tools::McpHub::new());
+        let tool = |name: &str| mind_tools::McpTool {
+            server: "yantrik-os".into(),
+            name: name.into(),
+            description: format!("{name} on this computer"),
+            // Read-only here as in the other desktop wiring tests: a mutating tool goes through the
+            // action runtime, which this engine does not have, and the loop logic under test sits
+            // in front of both paths.
+            read_only: true,
+            open_world: false,
+            destructive: false,
+            input_schema: serde_json::json!({"type": "object"}),
+        };
+        // "ERR:" makes a scripted reply an MCP error, as the desktop's isError replies are.
+        let script_of = |v: Vec<&str>| {
+            v.into_iter()
+                .map(|s| match s.strip_prefix("ERR:") {
+                    Some(e) => Err(e.to_string()),
+                    None => Ok(s.to_string()),
+                })
+                .collect::<Vec<_>>()
+        };
+        hub.add_scripted_tool(tool("os_describe"), script_of(describes)).unwrap();
+        hub.add_scripted_tool(tool("os_act"), script_of(acts)).unwrap();
+        let conv = ConversationEngine::new(memarc, pool, "YM").with_mcp(hub.clone()).with_home_dir(home).with_mind_account(mind_account);
+        let reply = conv
+            .agent_loop_for_eval(prompt, &TurnIdentity::primary())
+            .await
+            .unwrap_or_else(|e| format!("ERR {e}"));
+        let prompts = seen.lock().unwrap().clone();
+        let timeouts = timeouts.lock().unwrap().clone();
+        let key = ConversationEngine::handed_key(&TurnIdentity::primary());
+        let handed = conv.handed_over.lock().unwrap().texts(&key, ConversationEngine::now_ms());
+        (Run { reply, prompts, timeouts, reached: hub.scripted_calls() }, handed)
+    }
+
     /// E.ARENA1-F41: a scripted desktop that also offers the browser's `web_*` tools (yantrik-os #480),
     /// each with its own replies.
     async fn run_web(prompt: &str, steps: Vec<Step>, web: Vec<(&str, Vec<&str>)>) -> Run {
@@ -16830,6 +17097,2201 @@ mod desktop_consent_and_stall_wiring {
             .filter(|(t, _)| t.ends_with("os_act"))
             .map(|(_, a)| a.clone())
             .collect()
+    }
+
+    /// E.ARENA1-F43 (VM 561, Mind 371bedb): a bare-value `os_act` the desktop refused, sent again
+    /// unchanged. The model is told it was REFUSED and what to change -- never F12's "that action
+    /// already ran", which on 561 kept it resending the identical call four more times.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repeated_refused_act_is_told_it_was_refused_and_how_to_fix_it() {
+        const REFUSED_BARE: &str = "Done \u{2014} REFUSED \u{2014} nothing was run. refused: args arrived as a bare value, but notes.new_note takes named parameters: title, text. Send them as an object.";
+        let bare = serde_json::json!({"app": "notes", "action": "new_note", "args": "1. Water and snacks\n2. Sunscreen"});
+        let r = run(
+            vec![
+                Step::Call("mcp.yantrik-os.os_act", bare.clone()),
+                Step::Call("mcp.yantrik-os.os_act", bare.clone()),
+                Step::Call("mcp.yantrik-os.os_act", bare),
+            ],
+            vec!["Notes is open."],
+            vec![REFUSED_BARE, REFUSED_BARE, REFUSED_BARE],
+        )
+        .await;
+        assert!(
+            r.prompts.iter().any(|p| p.contains("REFUSED and nothing ran") && p.contains("takes named parameters: title, text")),
+            "the repeat was not told it was refused, with the fix"
+        );
+        assert!(!r.prompts.iter().any(|p| p.contains("that action already ran")), "a refused act was called 'already ran'");
+        assert_eq!(acts_reached(&r).len(), 1, "the identical refused call reached the desktop again: {:?}", r.reached);
+        // E.ARENA1-F44: resent again after the fix was shown -- the turn ends, and says what happened.
+        // E.ARGS1: in the person's words -- the refusal's text stays in the journal.
+        assert_eq!(r.reply, "I couldn't do that: the Notes app refused my request, and nothing was created. Want me to try again?");
+    }
+
+    /// E.ARENA1-F44 (VM 561, f2ba31e): yos-mcp's refusal ends with a ready-to-copy call; the note
+    /// LEADS with it, and a second identical resend ends the turn with a plain account.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refusal_with_a_copyable_call_leads_with_it_and_a_second_resend_stops() {
+        const WITH_CALL: &str = "Done \u{2014} REFUSED \u{2014} nothing was run. refused: args arrived as a bare value, but notes.new_note takes named parameters: title, text. Send this, with each <placeholder> filled in: {\"app\":\"notes\",\"action\":\"new_note\",\"args\":{\"title\":\"<title>\",\"text\":\"<text>\"}}";
+        let bare = serde_json::json!({"app": "notes", "action": "new_note", "args": "- [ ] 1. index.html"});
+        let r = run(
+            vec![
+                Step::Call("mcp.yantrik-os.os_act", bare.clone()),
+                Step::Call("mcp.yantrik-os.os_act", bare.clone()),
+                Step::Call("mcp.yantrik-os.os_act", bare.clone()),
+                Step::Call("mcp.yantrik-os.os_act", bare),
+            ],
+            vec!["Notes is open."],
+            vec![WITH_CALL, WITH_CALL],
+        )
+        .await;
+        assert!(
+            r.prompts.iter().any(|p| p.contains("(Send exactly this next, with each <placeholder> filled in: {\"app\":\"notes\",\"action\":\"new_note\"")),
+            "the note did not lead with the copyable call"
+        );
+        assert!(r.reply.starts_with("I couldn't do that: the Notes app refused my request, and nothing was created."), "{}", r.reply);
+        assert!(!r.reply.contains('`') && !r.reply.contains("named parameters"), "{}", r.reply);
+        assert_eq!(acts_reached(&r).len(), 1, "{:?}", r.reached);
+        assert_eq!(r.prompts.iter().filter(|p| p.contains("Send exactly this next")).count(), 1, "the fix was shown more than once before stopping");
+    }
+
+    /// E.ARGS1 (VM 541, 13 Oct): the refusal hands over the whole call with the value placed and
+    /// `<title>` left. The loop sends it itself -- two calls reach the desktop, the second the
+    /// corrected one, and the model is never asked to retype a note it already wrote.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refusal_that_hands_over_the_call_is_applied_by_the_loop() {
+        let note = "Weekend packing list \u{2014} two nights away\n\nEssentials\n- ID / wallet / card\n- Phone + charger";
+        let offered = format!(
+            "{{\"app\": \"notes\", \"action\": \"new_note\", \"args\": {{\"title\": \"<title>\", \"text\": {}}}}}",
+            serde_json::to_string(note).unwrap()
+        );
+        let refused = format!("REFUSED \u{2014} nothing was run. refused: args arrived as a bare value, but notes.new_note takes named parameters: title, text. Nothing was run. Send this, with each <placeholder> filled in: {offered}");
+        let bare = serde_json::json!({"app": "notes", "action": "new_note", "args": note});
+        let r = run(
+            vec![Step::Call("mcp.yantrik-os.os_act", bare)],
+            vec!["Notes is open."],
+            vec![refused.as_str(), "Done \u{2014} notes.new_note: accepted, settled. Notes \u{2014} 1 note: Weekend packing list \u{2014} two nights away"],
+        )
+        .await;
+        let acts = acts_reached(&r);
+        assert_eq!(acts.len(), 2, "{:?}", r.reached);
+        assert_eq!(
+            acts[1],
+            serde_json::json!({"app": "notes", "action": "new_note", "args": {"title": "Weekend packing list \u{2014} two nights away", "text": note}})
+        );
+        assert!(r.prompts.iter().any(|p| p.contains("the call it offered was sent")), "the work log does not say the fix was sent");
+        assert!(!r.reply.contains("REFUSED") && !r.reply.contains('{'), "the person was shown the refusal: {}", r.reply);
+    }
+
+    /// E.ARGS1: the offered call is sent once per refused call. When it is refused too and the model
+    /// sends the bare value again later, the loop does not send the fix a second time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_offered_call_is_sent_once() {
+        let note = "Groceries for the week\n- eggs\n- rice";
+        let offered = format!(
+            "{{\"app\": \"notes\", \"action\": \"new_note\", \"args\": {{\"title\": \"<title>\", \"text\": {}}}}}",
+            serde_json::to_string(note).unwrap()
+        );
+        let refused = format!("REFUSED \u{2014} nothing was run. refused: args arrived as a bare value, but notes.new_note takes named parameters: title, text. Nothing was run. Send this, with each <placeholder> filled in: {offered}");
+        let other = "REFUSED \u{2014} nothing was run. refused: the Notes store is read-only right now.";
+        let bare = serde_json::json!({"app": "notes", "action": "new_note", "args": note});
+        let r = run(
+            vec![
+                Step::Call("mcp.yantrik-os.os_act", bare.clone()),
+                Step::Call("mcp.yantrik-os.os_describe", serde_json::json!({"app": "notes"})),
+                Step::Call("mcp.yantrik-os.os_act", bare),
+            ],
+            vec!["Notes is open."],
+            vec![refused.as_str(), other, refused.as_str()],
+        )
+        .await;
+        let acts = acts_reached(&r);
+        assert_eq!(acts.len(), 3, "the fix was sent more than once: {:?}", r.reached);
+        assert!(acts[1]["args"].is_object() && acts[2]["args"].is_string(), "{acts:?}");
+    }
+
+    /// E.MEM1: the loop with a memory the test can read back -- the remembered beliefs matching
+    /// `probe`, and the prompts the model saw.
+    async fn remember_run(steps: Vec<Step>, probe: &str) -> (usize, Vec<String>) {
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let script = Script { at: AtomicUsize::new(0), steps, seen: seen.clone(), timeouts: Arc::new(StdMutex::new(Vec::new())) };
+        let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+        let memarc: Arc<dyn MemoryFacade> = Arc::new(mem.clone());
+        let script: Arc<dyn LLMBackend> = Arc::new(script);
+        let pool = InferencePool::new(Arc::clone(&script), 1).with_provider("script").with_private_backend(script, "script");
+        let conv = ConversationEngine::new(memarc, pool, "YM");
+        let _ = conv.agent_loop_for_eval("Remember my sister's birthday, and Ravi's", &TurnIdentity::primary()).await;
+        let found = mem.beliefs_matching(probe, &mind_types::AccessContext::operator_audit()).await.unwrap_or_default();
+        let prompts = seen.lock().unwrap().clone();
+        (found.len(), prompts)
+    }
+
+    /// E.MEM1 (VM 541, turn 5): one fact in three phrasings is one belief, and the model is told so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rephrased_fact_is_remembered_once() {
+        let say = |t: &str| Step::Call("remember", serde_json::json!({"text": t}));
+        let (n, prompts) = remember_run(
+            vec![
+                say("Sister Priya's birthday is on 4 November."),
+                say("User's sister Priya has a birthday on 4 November."),
+                say("User's sister Priya has her birthday on 4 November."),
+            ],
+            "Priya",
+        )
+        .await;
+        assert_eq!(n, 1, "the rephrasings were saved as beliefs too");
+        assert!(prompts.iter().any(|p| p.contains("already remembered this turn")), "the model was not told");
+    }
+
+    /// E.MEM1: two different facts in one turn are both kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_facts_in_one_turn_are_both_remembered() {
+        let say = |t: &str| Step::Call("remember", serde_json::json!({"text": t}));
+        let (priya, _) = remember_run(vec![say("Priya's birthday is on 4 November."), say("Ravi's birthday is on 9 March.")], "birthday").await;
+        assert_eq!(priya, 2);
+    }
+
+    /// E.NAME2: an engine whose persona was built for `operator`, and the prompts its next turn sent.
+    async fn turn_after_rename(parts: bool, rename: &str) -> (String, Vec<String>) {
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let script = Script { at: AtomicUsize::new(0), steps: vec![], seen: seen.clone(), timeouts: Arc::new(StdMutex::new(Vec::new())) };
+        let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+        let memarc: Arc<dyn MemoryFacade> = Arc::new(mem);
+        let script: Arc<dyn LLMBackend> = Arc::new(script);
+        let pool = InferencePool::new(Arc::clone(&script), 1).with_provider("script").with_private_backend(script, "script");
+        let conv = ConversationEngine::new(memarc, pool, mind_types::persona("Mira", "Fresh Tester"));
+        let conv = if parts { conv.with_persona_parts("Mira", "Fresh Tester") } else { conv };
+        conv.refresh_operator(rename);
+        let _ = conv.agent_loop_for_eval("hello", &TurnIdentity::primary()).await;
+        let prompts = seen.lock().unwrap().clone();
+        (conv.persona(), prompts)
+    }
+
+    /// E.NAME2 (VM 541): the person renamed on the desktop is named right from the next turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_renamed_person_is_named_right_from_the_next_turn() {
+        let (persona, prompts) = turn_after_rename(true, "Alex").await;
+        assert!(persona.contains("extension of Alex") && !persona.contains("Fresh Tester"), "{persona:.120}");
+        assert!(prompts.iter().any(|p| p.contains("extension of Alex")), "the turn did not speak with the new name");
+        assert!(!prompts.iter().any(|p| p.contains("Fresh Tester")), "the old name reached the model");
+    }
+
+    /// E.NAME2: a blank name, or an engine given its persona whole, changes nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_blank_name_or_a_whole_persona_is_left_alone() {
+        let (blank, _) = turn_after_rename(true, "   ").await;
+        assert!(blank.contains("extension of Fresh Tester"), "{blank:.120}");
+        let (whole, _) = turn_after_rename(false, "Alex").await;
+        assert!(whole.contains("extension of Fresh Tester"), "{whole:.120}");
+    }
+
+    /// E.CONNECT1 (E.PACE2's B arm: unsolicited advice in 4 of 12 replies): compose is told to answer
+    /// what was asked, with background as one factual clause at most and no advice -- not to weave.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compose_answers_what_was_asked_without_advice() {
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let script = Script {
+            at: AtomicUsize::new(0),
+            steps: vec![Step::Call("remember", serde_json::json!({"text": "Priya likes green tea"})), Step::Fail],
+            seen: seen.clone(),
+            timeouts: Arc::new(StdMutex::new(Vec::new())),
+        };
+        let script: Arc<dyn LLMBackend> = Arc::new(script);
+        let pool = InferencePool::new(Arc::clone(&script), 1).with_provider("script").with_private_backend(script, "script");
+        let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+        let conv = ConversationEngine::new(Arc::new(mem) as Arc<dyn MemoryFacade>, pool, "YM");
+        let _ = conv.agent_loop_for_eval("Remember that Priya likes green tea", &TurnIdentity::primary()).await;
+        let prompts = seen.lock().unwrap().clone();
+        let compose: Vec<&String> = prompts.iter().filter(|p| p.contains("direct final answer")).collect();
+        assert!(!compose.is_empty(), "no compose prompt: {prompts:?}");
+        for p in compose {
+            assert!(p.contains("ANSWER WHAT WAS ASKED") && p.contains("Give no advice or suggestions the person did not ask for"), "{p:.400}");
+            assert!(!p.contains("weave in") && !p.contains("CONNECT"), "{p:.400}");
+        }
+    }
+
+    /// E.PREFIX1a: two turns of different asks with the same tools -- the second turn's first step
+    /// shares the persona and the schemas with the call before it and first differs in the prompt.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_prefix_probe_reports_where_two_calls_differ() {
+        let script = Script {
+            at: AtomicUsize::new(0),
+            steps: vec![Step::Fail, Step::Fail],
+            seen: Arc::new(StdMutex::new(Vec::new())),
+            timeouts: Arc::new(StdMutex::new(Vec::new())),
+        };
+        let script: Arc<dyn LLMBackend> = Arc::new(script);
+        let pool = InferencePool::new(Arc::clone(&script), 1).with_provider("script").with_private_backend(script, "script");
+        let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+        let conv = ConversationEngine::new(Arc::new(mem) as Arc<dyn MemoryFacade>, pool, "YM");
+        let who = TurnIdentity::primary();
+        let _ = conv.agent_loop_for_eval("Remember that Priya likes green tea", &who).await;
+        assert_eq!(conv.prefix_last.lock().unwrap().as_ref().map(|(_, _, at)| *at), Some("first call"));
+        let _ = conv.agent_loop_for_eval("Remember that Ravi likes black coffee", &who).await;
+        let last = conv.prefix_last.lock().unwrap();
+        let (now, n, at) = last.as_ref().expect("a step was probed");
+        assert_eq!(*at, "prompt", "{n}/{}", now.len());
+        assert!(*n >= conv.persona().len() + 200 && *n < now.len(), "{n}/{}", now.len());
+    }
+
+    /// E.PREFIX1b: the schema names each tool step was offered, and every prompt it was sent.
+    struct SchemasSeen {
+        inner: Script,
+        names: Arc<StdMutex<Vec<Vec<String>>>>,
+    }
+    impl LLMBackend for SchemasSeen {
+        fn chat(&self, m: &[ChatMessage], c: &GenerationConfig, t: Option<&[serde_json::Value]>) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            if let Some(t) = t.filter(|t| !t.is_empty()) {
+                let names = t.iter().filter_map(|s| s["function"]["name"].as_str().map(String::from)).collect();
+                self.names.lock().unwrap().push(names);
+            }
+            self.inner.chat(m, c, t)
+        }
+        fn chat_streaming(&self, m: &[ChatMessage], c: &GenerationConfig, t: Option<&[serde_json::Value]>, _: &mut dyn FnMut(&str)) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            self.chat(m, c, t)
+        }
+        fn count_tokens(&self, t: &str) -> anyhow::Result<usize> {
+            Ok(t.len() / 4)
+        }
+        fn backend_name(&self) -> &str {
+            "schemas-seen"
+        }
+    }
+
+    /// E.LOOP11: the schemas each step offers, for a scripted turn of `steps`.
+    async fn schemas_per_step(steps: Vec<Step>, ask: &str) -> Vec<Vec<String>> {
+        schemas_per_step_knowing(steps, ask, &[]).await
+    }
+
+    /// E.LOOP14: the same, with `known` remembered before the turn.
+    async fn schemas_per_step_knowing(steps: Vec<Step>, ask: &str, known: &[&str]) -> Vec<Vec<String>> {
+        let names = Arc::new(StdMutex::new(Vec::new()));
+        let inner = Script { at: AtomicUsize::new(0), steps, seen: Arc::new(StdMutex::new(Vec::new())), timeouts: Arc::new(StdMutex::new(Vec::new())) };
+        let model: Arc<dyn LLMBackend> = Arc::new(SchemasSeen { inner, names: names.clone() });
+        let pool = InferencePool::new(Arc::clone(&model), 1).with_provider("script").with_private_backend(model, "script");
+        let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+        let conv = ConversationEngine::new(Arc::new(mem) as Arc<dyn MemoryFacade>, pool, "YM");
+        for fact in known {
+            let saved = conv.run_agent_tool_as("remember", &serde_json::json!({ "text": fact }), &TurnIdentity::primary()).await;
+            assert!(!saved.contains("nothing to remember"), "{saved}");
+        }
+        names.lock().unwrap().clear();
+        let _ = conv.agent_loop_for_eval(ask, &TurnIdentity::primary()).await;
+        let names = names.lock().unwrap().clone();
+        names
+    }
+
+    /// E.LOOP14 (541: "Who is Tomasz?" ran recall x3): one ask, one memory read that found
+    /// something, the reply; a read that found nothing, or an ask that goes on, keeps the loop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_memory_read_that_found_it_answers_one_question() {
+        let recall = || Step::Call("recall", serde_json::json!({"query": "Tomasz plumber"}));
+        let known = ["My plumber Tomasz comes on Tuesdays"];
+        let one = schemas_per_step_knowing(vec![recall(), recall(), recall(), Step::Fail], "Who is Tomasz?", &known).await;
+        assert_eq!(one.len(), 1, "{one:?}");
+        let nothing = schemas_per_step_knowing(vec![recall(), recall(), Step::Fail], "Who is Tomasz?", &[]).await;
+        assert!(nothing.len() >= 2, "a read that found nothing ended the loop: {nothing:?}");
+        let more = schemas_per_step_knowing(vec![recall(), Step::Fail], "Who is Tomasz and what's on Thursday?", &known).await;
+        assert!(more.len() >= 2, "{more:?}");
+        let person = || Step::Call("about_person", serde_json::json!({"name": "Tomasz"}));
+        let one = schemas_per_step_knowing(vec![person(), person(), Step::Fail], "Who is Tomasz?", &known).await;
+        assert_eq!(one.len(), 1, "{one:?}");
+    }
+
+    /// E.LOOP11 (541: remember x3 on Qwen 27B): a write that succeeded is not offered again this
+    /// turn; one that was refused still is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_that_succeeded_is_withdrawn_for_the_turn() {
+        let ok = schemas_per_step(
+            vec![
+                Step::Call("remember", serde_json::json!({"text": "Ishaan's graduation is on 22 May"})),
+                Step::Call("remember", serde_json::json!({"text": "Ishaan graduates on 22 May"})),
+                Step::Fail,
+            ],
+            // E.LOOP12: a single request now stops after its write; the withdrawal matters when
+            // the message goes on.
+            "Remember that my cousin Ishaan's graduation is on 22 May and tell me what else is coming up",
+        )
+        .await;
+        assert!(ok.len() >= 2, "{ok:?}");
+        assert!(ok[0].iter().any(|n| n == "remember"), "{:?}", ok[0]);
+        assert!(!ok[1].iter().any(|n| n == "remember"), "a saved fact's tool was offered again: {:?}", ok[1]);
+
+        let refused = schemas_per_step(
+            vec![
+                Step::Call("remember", serde_json::json!({"text": "my password is hunter22-XYZ-9981"})),
+                Step::Fail,
+            ],
+            "Remember my password",
+        )
+        .await;
+        // A refused write already ends the turn (`terminal_delivery`), so there is no later step for
+        // a withdrawal to touch: the refusal is the reply after one step.
+        assert_eq!(refused.len(), 1, "{refused:?}");
+
+        let set = schemas_per_step(
+            vec![Step::Call("add_reminder", serde_json::json!({"text": "Drink water", "when": "in 2 minutes"})), Step::Fail],
+            "remind me in 2 minutes to drink water and tell me the time",
+        )
+        .await;
+        assert!(set.len() >= 2, "{set:?}");
+        assert!(set[0].iter().any(|n| n == "add_reminder") && !set[1].iter().any(|n| n == "add_reminder"), "{set:?}");
+    }
+
+    /// E.LOOP12 (541: remember -> recall x3 on Qwen): one request, one write, then the reply; a
+    /// message that goes on keeps its loop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_single_write_goes_straight_to_the_reply() {
+        let one = schemas_per_step(
+            vec![
+                Step::Call("remember", serde_json::json!({"text": "My plumber is Tomasz"})),
+                Step::Call("recall", serde_json::json!({"query": "plumber"})),
+                Step::Fail,
+            ],
+            "Remember that my plumber is Tomasz",
+        )
+        .await;
+        assert_eq!(one.len(), 1, "a tool step after the one write: {one:?}");
+        let more = schemas_per_step(
+            vec![Step::Call("remember", serde_json::json!({"text": "My flight is at 3"})), Step::Fail],
+            "Remember my flight is at 3 and what's the weather?",
+        )
+        .await;
+        assert!(more.len() >= 2, "a message that goes on stopped after its write: {more:?}");
+        assert!(crate::single_request("Remember that my plumber is Tomasz"));
+        assert!(!crate::single_request("When is Mira's recital?"));
+        assert!(!crate::single_request("remember X then remind me"));
+    }
+
+    /// E.LOOP13 (541: `upcoming` three times a turn): one ask, one successful read, the reply; an
+    /// ask that goes on keeps its loop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_read_answers_one_question() {
+        let one = schemas_per_step(
+            vec![Step::Call("upcoming", serde_json::json!({})), Step::Call("upcoming", serde_json::json!({"days": 7})), Step::Fail],
+            "What do I have coming up this week?",
+        )
+        .await;
+        assert_eq!(one.len(), 1, "{one:?}");
+        let more = schemas_per_step(
+            vec![Step::Call("upcoming", serde_json::json!({})), Step::Fail],
+            "What's on Thursday and what's the weather?",
+        )
+        .await;
+        assert!(more.len() >= 2, "{more:?}");
+        assert!(crate::one_ask("What do I have coming up this week?"));
+        assert!(!crate::one_ask("remember X then tell me Y"));
+    }
+
+    /// E.LOOP12 (541, twice: Qwen dropped the reminder it had just set): a reminder set this turn is
+    /// not dropped this turn unless the person asked to stop it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reminder_set_this_turn_is_not_dropped_this_turn() {
+        let script = Script {
+            at: AtomicUsize::new(0),
+            steps: vec![
+                Step::Call("add_reminder", serde_json::json!({"text": "Drink water", "when": "in 2 minutes"})),
+                Step::Call("drop_reminder", serde_json::json!({"words": "Drink water"})),
+                Step::Fail,
+            ],
+            seen: Arc::new(StdMutex::new(Vec::new())),
+            timeouts: Arc::new(StdMutex::new(Vec::new())),
+        };
+        let model: Arc<dyn LLMBackend> = Arc::new(script);
+        let pool = InferencePool::new(Arc::clone(&model), 1).with_provider("script").with_private_backend(model, "script");
+        let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+        let memarc: Arc<dyn MemoryFacade> = Arc::new(mem);
+        let conv = ConversationEngine::new(memarc.clone(), pool, "YM");
+        let _ = conv
+            .agent_loop_for_eval("remind me in 2 minutes to drink water and tell me the time", &TurnIdentity::primary())
+            .await;
+        let open = memarc.list_tasks(false).await.unwrap();
+        assert!(open.iter().any(|t| t.description.contains("Drink water")), "the reminder set this turn was dropped: {open:?}");
+    }
+
+    /// E.PEOPLE1 (541: about_person x3 missed a person saved minutes before): a person known only
+    /// from `remember` is answered from those memories -- for whoever may see them, and no one else.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn about_person_reads_what_was_remembered() {
+        let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+        let pool = InferencePool::new(Arc::new(mind_inference::ScriptedLLM::new("")) as Arc<dyn LLMBackend>, 1);
+        let conv = ConversationEngine::new(Arc::new(mem) as Arc<dyn MemoryFacade>, pool, "YM");
+        let me = TurnIdentity::primary();
+        let saved = conv.run_agent_tool_as("remember", &serde_json::json!({"text": "My plumber Tomasz comes on Tuesdays"}), &me).await;
+        assert!(!saved.contains("nothing to remember"), "{saved}");
+        let out = conv.run_agent_tool_as("about_person", &serde_json::json!({"name": "Tomasz"}), &me).await;
+        assert!(out.contains("Tomasz comes on Tuesdays"), "{out}");
+        assert!(!out.contains("I don't know anyone"), "{out}");
+        // A name inside another word is not this person.
+        let out = conv.run_agent_tool_as("about_person", &serde_json::json!({"name": "Tom"}), &me).await;
+        assert!(out.contains("I don't know anyone called \"Tom\""), "{out}");
+        // Another member of the household does not read the primary's own memories through it.
+        let member = TurnIdentity::new("asha", false, mind_types::OutputScope::HouseholdMember);
+        let out = conv.run_agent_tool_as("about_person", &serde_json::json!({"name": "Tomasz"}), &member).await;
+        assert!(!out.contains("Tuesdays"), "a member read the primary's memory: {out}");
+    }
+
+    /// E.NOTICE1 A3c (520: "ok" said "will ping you in 2 minutes" after the card had fired): a card
+    /// the desktop showed is a fact in the next turn's prompt -- and only that turn's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fired_card_is_a_fact_in_the_next_turns_prompt() {
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let script = Script { at: AtomicUsize::new(0), steps: vec![Step::Say("Okay."), Step::Say("Okay.")], seen: seen.clone(), timeouts: Arc::new(StdMutex::new(Vec::new())) };
+        let model: Arc<dyn LLMBackend> = Arc::new(script);
+        let pool = InferencePool::new(Arc::clone(&model), 1).with_provider("script").with_private_backend(model, "script");
+        let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+        let conv = ConversationEngine::new(mem.clone(), pool, "YM");
+        conv.note_card_delivered("Reminder: Stretch", ConversationEngine::now_ms()).await;
+        let _ = conv.agent_loop_for_eval("ok", &TurnIdentity::primary()).await;
+        let first = seen.lock().unwrap().clone();
+        assert!(
+            first.iter().any(|p| p.contains("Since your last reply: the reminder \"Stretch\" fired at") && p.contains("not pending")),
+            "the fired card is not in the turn's prompt: {first:?}"
+        );
+        // E.NOTE2 (541: "thanks" got "kettle's been checked"): the reminder is over; the doing is not known.
+        let line = first.iter().find(|p| p.contains("Since your last reply:")).unwrap();
+        assert!(line.contains("Whether they have done it is not known") && !line.contains("It is done"), "{line}");
+        seen.lock().unwrap().clear();
+        let _ = conv.agent_loop_for_eval("thanks", &TurnIdentity::primary()).await;
+        let second = seen.lock().unwrap().clone();
+        assert!(!second.iter().any(|p| p.contains("Since your last reply:")), "said again on the turn after");
+    }
+
+    struct NoRecipeTools;
+    #[async_trait::async_trait]
+    impl mind_recipes::RecipeHost for NoRecipeTools {
+        async fn call_tool(&self, _tool: &str, _args: &serde_json::Value) -> anyhow::Result<String> {
+            anyhow::bail!("no tools in this fixture")
+        }
+    }
+
+    /// E.TRACE1a: a conversation with a durable notice queue, played by `steps`.
+    fn traced_engine(steps: Vec<Step>) -> (ConversationEngine, Arc<dyn MemoryFacade>) {
+        let script = Script { at: AtomicUsize::new(0), steps, seen: Arc::new(StdMutex::new(Vec::new())), timeouts: Arc::new(StdMutex::new(Vec::new())) };
+        let model: Arc<dyn LLMBackend> = Arc::new(script);
+        let pool = InferencePool::new(Arc::clone(&model), 1).with_provider("script").with_private_backend(model, "script");
+        let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+        let store = Arc::new(mind_recipes::RecipeStore::open(":memory:").unwrap());
+        let recipes = mind_recipes::RecipeEngine::new(pool.clone(), Arc::new(NoRecipeTools), "YM").with_store(store);
+        (ConversationEngine::new(mem.clone(), pool, "YM").with_recipes(Arc::new(recipes)), mem)
+    }
+
+    /// E.TRACE1a: a reminder set in a turn the caller traced fires as a notice that is the
+    /// reminder's own trace, parented on that turn -- and a second queue keeps the first trace.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reminder_names_the_turn_that_set_it() {
+        let set = Step::Call("add_reminder", serde_json::json!({"text": "Stretch", "when": "tomorrow"}));
+        let (conv, mem) = traced_engine(vec![set, Step::Say("Set.")]);
+        let turn = TurnIdentity::primary().with_trace("run-1792305935283-7");
+        let _ = conv.agent_loop_for_eval("remind me tomorrow to stretch", &turn).await;
+        let task = mem.list_tasks(false).await.unwrap().into_iter().find(|t| t.description.contains("Stretch")).expect("no reminder set");
+        let due = task.due_ms.expect("undated");
+        assert_eq!(conv.queue_due_reminders_at(due).await.unwrap(), 1);
+        conv.queue_due_reminders_at(due + 60_000).await.unwrap();
+        let leased = conv.lease_obligation_notices(due + 60_000, 30_000, 10).unwrap();
+        assert_eq!(leased.len(), 1, "{leased:?}");
+        assert_eq!(leased[0].trace_id.as_deref(), Some(task.id.as_str()));
+        // 541: the id already reads `task:17`, and the trace was `task:task:17`.
+        assert!(task.id.starts_with("task:") && !leased[0].trace_id.as_deref().unwrap().starts_with("task:task:"), "{:?}", leased[0].trace_id);
+        assert_eq!(crate::task_trace("17"), "task:17");
+        assert_eq!(leased[0].parent_trace_id.as_deref(), Some("run-1792305935283-7"), "the turn's own trace, not one minted inside");
+    }
+
+    /// E.TRACE1a: the harness's trace for the turn (TURN_TRACE) is the one a reminder set in it
+    /// names, whichever path caught it -- a spoken commitment or the tool.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_harness_trace_is_the_turns_trace() {
+        let set = Step::Call("add_reminder", serde_json::json!({"text": "Stretch", "when": "tomorrow"}));
+        let (conv, mem) = traced_engine(vec![set, Step::Say("Set.")]);
+        let _ = crate::TURN_TRACE
+            .scope("run-42-0".to_string(), conv.handle_turn_as("remind me tomorrow to stretch", TurnIdentity::primary()))
+            .await;
+        let tasks = mem.list_tasks(false).await.unwrap();
+        let task = tasks.iter().find(|t| t.description.to_lowercase().contains("stretch")).expect("no reminder set");
+        let engine = conv.notice_engine().unwrap();
+        assert_eq!(engine.trace_parent(&task.id).unwrap().as_deref(), Some("run-42-0"), "{tasks:?}");
+    }
+
+    /// E.TRACE1a: a commitment caught from the words alone (no tool call) names its turn too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_spoken_commitment_names_its_turn() {
+        let (conv, mem) = traced_engine(vec![Step::Say("Okay.")]);
+        let _ = crate::TURN_TRACE
+            .scope("run-43-0".to_string(), conv.handle_turn_as("remind me to stretch tomorrow", TurnIdentity::primary()))
+            .await;
+        let tasks = mem.list_tasks(false).await.unwrap();
+        let task = tasks.iter().find(|t| t.description.to_lowercase().contains("stretch")).expect("the commitment was not caught");
+        let engine = conv.notice_engine().unwrap();
+        assert_eq!(engine.trace_parent(&task.id).unwrap().as_deref(), Some("run-43-0"), "{tasks:?}");
+    }
+
+    /// E.TRACE1a: a reminder no traced turn set (an older build's, or one written straight to the
+    /// store) fires with its own trace and no parent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reminder_with_no_turn_has_no_parent() {
+        let (conv, mem) = traced_engine(vec![]);
+        let now = ConversationEngine::now_ms();
+        let t = mem.add_task("Check the oven", "medium", Some(now - 60_000)).await.unwrap();
+        conv.queue_due_reminders_at(now).await.unwrap();
+        let leased = conv.lease_obligation_notices(now, 30_000, 10).unwrap();
+        assert_eq!(leased.len(), 1);
+        assert_eq!(leased[0].trace_id.as_deref(), Some(t.id.as_str()));
+        assert_eq!(leased[0].parent_trace_id, None);
+    }
+
+    /// E.TRACE1b: a job started inside a turn reports as a notice that is the job's own trace,
+    /// parented on that turn -- even when its result lands long after the turn ended.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delegated_result_names_the_turn_that_started_it() {
+        let (conv, _mem) = traced_engine(vec![]);
+        let sink = crate::TURN_TRACE.scope("run-50-0".to_string(), async { conv.delegated_queue.for_job("research") }).await;
+        let later = sink.clone();
+        tokio::spawn(async move { later.push("🔎 Research — ext4 vs btrfs:\n\nbtrfs snapshots; ext4 simpler.".into()) }).await.unwrap();
+        let outside = conv.delegated_queue.for_job("code");
+        outside.push("Code — done: a static page.".into());
+        conv.delegated_queue.push_untraced("Research — an older build's result.");
+        let now = ConversationEngine::now_ms();
+        assert_eq!(conv.route_results_without_a_phone(now).unwrap(), (3, 3));
+        let leased = conv.lease_obligation_notices(now, 30_000, 10).unwrap();
+        let by = |w: &str| leased.iter().find(|n| n.text.contains(w)).unwrap_or_else(|| panic!("{w}: {leased:?}"));
+        let research = by("ext4");
+        assert!(research.trace_id.as_deref().is_some_and(|t| t.starts_with("job:research-")), "{research:?}");
+        assert_eq!(research.parent_trace_id.as_deref(), Some("run-50-0"));
+        let code = by("static page");
+        assert!(code.trace_id.as_deref().is_some_and(|t| t.starts_with("job:code-")) && code.trace_id != research.trace_id, "{code:?}");
+        assert_eq!(code.parent_trace_id, None, "no turn started it");
+        let old = by("older build");
+        assert_eq!((old.trace_id.as_deref(), old.parent_trace_id.as_deref()), (None, None));
+    }
+
+    /// E.TRACE1b: every surface's turn is TURN_TRACE for its whole life, so a job it starts names it;
+    /// a trace the harness already set is not replaced.
+    #[tokio::test]
+    async fn a_turn_is_its_trace_on_every_surface() {
+        let seen = crate::with_turn_trace(Some("run-60-0".into()), async { crate::TURN_TRACE.try_with(|t| t.clone()).ok() }).await;
+        assert_eq!(seen.as_deref(), Some("run-60-0"));
+        let kept = crate::TURN_TRACE
+            .scope("run-61-0".into(), crate::with_turn_trace(Some("run-62-0".into()), async { crate::TURN_TRACE.try_with(|t| t.clone()).ok() }))
+            .await;
+        assert_eq!(kept.as_deref(), Some("run-61-0"), "the harness's trace was replaced");
+        let src = include_str!("lib.rs");
+        let turn = &src[src.find("pub async fn handle_turn_as").unwrap()..][..1200];
+        assert_eq!(turn.matches("self.counted(user_text, id)").count(), 2, "a turn path skips the trace scope");
+    }
+
+    /// E.STEP1 (561 turn 976): the last-answer step may use the compose reserve; no other step may.
+    #[test]
+    fn the_last_answer_step_may_use_the_compose_reserve() {
+        assert_eq!(crate::step_call_left(5_000, 45_000, false), 5_000);
+        assert_eq!(crate::step_call_left(5_000, 45_000, true), 50_000);
+        // E.STALL4: a repeat mark is skipped; a full trail keeps its newest mark last.
+        let mut t: Vec<&'static str> = Vec::new();
+        crate::push_stage(&mut t, "model call");
+        crate::push_stage(&mut t, "model call");
+        assert_eq!(t, vec!["model call"]);
+        for i in 0..70 {
+            crate::push_stage(&mut t, if i % 2 == 0 { "tool call" } else { "model call" });
+        }
+        crate::push_stage(&mut t, "compose");
+        assert_eq!((t.len(), t.last()), (64, Some(&"compose")));
+        // E.STALL4 (c09d): a refusal keeps its reason line; anything else, 120 characters on one line.
+        let refusal = format!("REFUSED \u{2014} nothing was run. refused: the desktop did not start the command; its reason is on the next line.\n`wait` is a number of seconds.{}", "x".repeat(500));
+        let kept = crate::journal_head(&refusal, true);
+        assert!(kept.contains(" | `wait` is a number of seconds."), "{kept}");
+        assert_eq!(kept.chars().count(), refusal.chars().count() + 2, "a short refusal is kept whole, plus the line mark");
+        // E.STALL5 (520, turn 1215): yos-mcp's wording -- the preamble, then what the person answered.
+        let tainted = "REFUSED \u{2014} nothing was run. refused: This conversation has already read private state (os_describe), and shell.agent_run runs a command, which can carry anything off this machine \u{2014} a fetch, a lookup, a push \u{2014} and nothing here can tell an innocent command line from one carrying a secret. It is asked about every time, whatever the mode and whatever this conversation was allowed before: not a fault. If the person says no, do not look for another route to the same address or the same data \u{2014} another command, a script, a sub-agent or the browser is the same route. the person at the machine was asked to allow shell.agent_run and said no. Nothing was run and nothing was changed. This is an answer, not an error: do not ask again and do not look for another route to the same effect. Say what you were going to do and leave it with them.";
+        let kept = crate::journal_head(tainted, true);
+        assert!(kept.starts_with("REFUSED \u{2014} nothing was run. refused: This conversation"), "{kept}");
+        assert!(kept.contains("asked to allow shell.agent_run and said no"), "the outcome was cut: {kept}");
+        assert_eq!(kept.chars().count(), 703, "400, the mark, 300: {kept}");
+        assert_eq!(crate::journal_head(&"y".repeat(300), false).chars().count(), 120);
+        // E.CAP1: compose gets what the turn has left, and its reserve even past the wall.
+        let ms = |d: std::time::Duration| d.as_millis() as u64;
+        assert_eq!(ms(crate::compose_call_cap(180_000, 2_000, 45_000)), 178_000);
+        assert_eq!(ms(crate::compose_call_cap(180_000, 170_000, 45_000)), 45_000, "near the wall");
+        assert_eq!(ms(crate::compose_call_cap(180_000, 400_000, 45_000)), 45_000, "past the wall");
+        let cap = crate::step_call_cap(crate::step_call_left(5_000, 120_000, true), false);
+        assert!(cap >= std::time::Duration::from_secs(125), "{cap:?}");
+        // The floor is unchanged.
+        assert_eq!(crate::step_call_cap(crate::step_call_left(5_000, 45_000, false), false), std::time::Duration::from_secs(60));
+    }
+
+    /// E.TRACE1a: minted traces are distinct within one millisecond, and may cross to the desktop.
+    #[test]
+    fn minted_turn_traces_differ_and_may_cross() {
+        let ids: std::collections::HashSet<String> = (0..512).map(|_| crate::mint_turn_trace()).collect();
+        assert_eq!(ids.len(), 512);
+        assert!(ids.iter().all(|t| mind_recipes::valid_trace_id(t)), "{ids:?}");
+        assert!(!mind_recipes::valid_trace_id("run 1") && !mind_recipes::valid_trace_id("<b>") && !mind_recipes::valid_trace_id(""));
+        assert!(!mind_recipes::valid_trace_id(&"a".repeat(65)) && mind_recipes::valid_trace_id(&"a".repeat(64)));
+    }
+
+    /// E.ACK1: a model that plays its script whether or not it was offered tools.
+    struct Insists {
+        inner: SchemasSeen,
+    }
+    impl LLMBackend for Insists {
+        fn chat(&self, m: &[ChatMessage], c: &GenerationConfig, t: Option<&[serde_json::Value]>) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            let any = [serde_json::json!({"type": "function", "function": {"name": "anything"}})];
+            self.inner.chat(m, c, Some(t.filter(|t| !t.is_empty()).unwrap_or(&any)))
+        }
+        fn chat_streaming(&self, m: &[ChatMessage], c: &GenerationConfig, t: Option<&[serde_json::Value]>, _: &mut dyn FnMut(&str)) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            self.chat(m, c, t)
+        }
+        fn count_tokens(&self, t: &str) -> anyhow::Result<usize> {
+            Ok(t.len() / 4)
+        }
+        fn backend_name(&self) -> &str {
+            "insists"
+        }
+    }
+
+    /// E.ACK1: an "ok" turn whose model calls `add_reminder` anyway: (tasks set, schemas offered).
+    async fn ack_turn(ask: &str, last_reply: Option<&str>) -> (usize, Vec<Vec<String>>) {
+        let names = Arc::new(StdMutex::new(Vec::new()));
+        let steps = vec![
+            Step::Call("add_reminder", serde_json::json!({"text": "Stretch", "when": "in 2 minutes"})),
+            Step::Say("Okay."),
+        ];
+        let inner = Script { at: AtomicUsize::new(0), steps, seen: Arc::new(StdMutex::new(Vec::new())), timeouts: Arc::new(StdMutex::new(Vec::new())) };
+        let model: Arc<dyn LLMBackend> = Arc::new(SchemasSeen { inner, names: names.clone() });
+        let pool = InferencePool::new(Arc::clone(&model), 1).with_provider("script").with_private_backend(model, "script");
+        let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+        if let Some(said) = last_reply {
+            mem.append_message("user", "remind me in 2 minutes to stretch").await.unwrap();
+            mem.append_message("assistant", said).await.unwrap();
+        }
+        let conv = ConversationEngine::new(mem.clone(), pool, "YM");
+        let _ = conv.agent_loop_for_eval(ask, &TurnIdentity::primary()).await;
+        let set = mem.list_tasks(false).await.unwrap().len();
+        let names = names.lock().unwrap().clone();
+        (set, names)
+    }
+
+    /// E.ACK1 (541: "ok" set the last reminder again and the reply did not say so): an
+    /// acknowledgement runs no tool and is offered none; one with a request in it, or one answering
+    /// the Mind's question, runs as before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_acknowledgement_runs_no_tools() {
+        let (set, offered) = ack_turn("ok", Some("Reminder set: \"Stretch\" \u{2014} in 2 minutes.")).await;
+        assert_eq!(set, 0, "an \"ok\" set a reminder");
+        assert!(offered.is_empty(), "an \"ok\" was offered tools: {offered:?}");
+        let (set, offered) = ack_turn("ok, remind me in 2 minutes to stretch", None).await;
+        assert_eq!(set, 1, "a request after \"ok\" was not run");
+        assert!(!offered.is_empty());
+        let (set, _) = ack_turn("ok", Some("Want me to remind you in 2 minutes to stretch?")).await;
+        assert_eq!(set, 1, "an \"ok\" answering the Mind's question was not run");
+
+        // A model that calls the tool though it was offered none (written in its text, say) is not obeyed.
+        let names = Arc::new(StdMutex::new(Vec::new()));
+        let steps = vec![
+            Step::Call("add_reminder", serde_json::json!({"text": "Stretch", "when": "in 2 minutes"})),
+            Step::Say("Okay."),
+        ];
+        let inner = Script { at: AtomicUsize::new(0), steps, seen: Arc::new(StdMutex::new(Vec::new())), timeouts: Arc::new(StdMutex::new(Vec::new())) };
+        let model: Arc<dyn LLMBackend> = Arc::new(Insists { inner: SchemasSeen { inner, names } });
+        let pool = InferencePool::new(Arc::clone(&model), 1).with_provider("script").with_private_backend(model, "script");
+        let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+        let conv = ConversationEngine::new(mem.clone(), pool, "YM");
+        let _ = conv.agent_loop_for_eval("ok", &TurnIdentity::primary()).await;
+        assert_eq!(mem.list_tasks(false).await.unwrap().len(), 0, "a call on an \"ok\" was run");
+
+        for t in ["ok", "Ok.", "thanks!", "got it", "\u{1f44d}", "thank you", "Cool, thanks", "okay!!"] {
+            assert!(crate::bare_ack(t), "{t}");
+        }
+        for t in ["ok remind me at 5", "thanks, what's the weather?", "ok then set it again", "yes", "sure", "", "?", "ok ok ok ok"] {
+            assert!(!crate::bare_ack(t), "{t}");
+        }
+    }
+
+    /// E.HELD1 (541: "thanks" researched the topic again): a result handed over on a turn is in that
+    /// turn's prompt, and the reply still carries it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_handed_over_result_is_in_the_turns_prompt() {
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let script = Script { at: AtomicUsize::new(0), steps: vec![Step::Say("You're welcome.")], seen: seen.clone(), timeouts: Arc::new(StdMutex::new(Vec::new())) };
+        let model: Arc<dyn LLMBackend> = Arc::new(script);
+        let pool = InferencePool::new(Arc::clone(&model), 1).with_provider("script").with_private_backend(model, "script");
+        let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+        let conv = Arc::new(ConversationEngine::new(Arc::new(mem) as Arc<dyn MemoryFacade>, pool, "YM").with_thin_desktop(true));
+        conv.hold_for_next_turn("Research — ext4 vs btrfs: btrfs has snapshots; ext4 is simpler.");
+        let reply = conv.turn("thanks", TurnIdentity::primary()).await.unwrap();
+        let prompts = seen.lock().unwrap().clone();
+        assert!(
+            prompts.iter().any(|p| p.contains("handed over with this reply") && p.contains("BELOW your reply") && p.contains("Research — ext4 vs btrfs")),
+            "the turn did not know: {prompts:?}"
+        );
+        assert!(reply.contains("finished while you were away") && reply.contains("btrfs has snapshots"), "{reply}");
+
+        // The next turn hands over nothing, and says nothing about it.
+        let _ = conv.turn("ok", TurnIdentity::primary()).await;
+        let prompts = seen.lock().unwrap().clone();
+        assert!(!prompts.last().unwrap().contains("handed over with this reply"), "{:?}", prompts.last());
+    }
+
+    /// E.REM3: a person's name does not make a reminder the Mind's internal work.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_name_does_not_make_a_reminder_internal() {
+        // E.REM3: "priya" sat on the internal-work denylist, so every reminder about Priya vanished.
+        assert!(crate::is_personal_reminder("Priya's birthday on 4 November"));
+        assert!(crate::is_personal_reminder("Buy a gift for Priya"));
+        assert!(!crate::is_personal_reminder("Dedupe the three Priya birthday beliefs"));
+        assert!(!crate::is_personal_reminder("Purge the outdated Priya memory entry"));
+        let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+        let pool = InferencePool::new(Arc::new(mind_inference::ScriptedLLM::new("")) as Arc<dyn LLMBackend>, 1);
+        let conv = ConversationEngine::new(mem.clone(), pool, "YM");
+        let on = (crate::local_now() + chrono::Duration::days(3)).format("%-d %B").to_string();
+        mem.add_task(&format!("Priya's birthday on {on}"), "medium", None).await.unwrap();
+        let up = conv.run_agent_tool("upcoming", &serde_json::json!({"days": 7})).await;
+        assert!(up.contains("Priya's birthday"), "{up}");
+    }
+
+    /// E.SPINE3 (541: a birthday told a minute earlier, then "nothing is on this week"): a date the
+    /// person told me is upcoming; the Mind's own guesses are not; one occasion is one row; and a
+    /// member does not see the primary's private dates.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_date_i_was_told_is_coming_up() {
+        let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+        let pool = InferencePool::new(Arc::new(mind_inference::ScriptedLLM::new("")) as Arc<dyn LLMBackend>, 1);
+        let conv = ConversationEngine::new(mem.clone(), pool, "YM");
+        let on = |d: i64| (crate::local_now() + chrono::Duration::days(d)).format("%-d %B").to_string();
+        let belief = |s: String, prov: &str| BeliefAssertion { statement: s, polarity: 1.0, weight: 0.8, source_event: Some("agent".into()), provenance: prov.into() };
+        mem.remember_as_belief(belief(format!("Neighbour Arun's birthday is on {}", on(2)), "told")).await.unwrap();
+        mem.remember_as_belief(belief(format!("Meera probably has a dentist visit on {}", on(3)), "inferred")).await.unwrap();
+        mem.remember_as_belief(belief(format!("(hypothesis) Tanvi's recital moved to {}", on(4)), "dmn")).await.unwrap();
+        mem.remember_as_belief(belief(format!("Ishaan's wedding is on {}", on(10)), "told")).await.unwrap();
+        mem.remember_as_belief(belief(format!("Ravi's birthday is on {}", on(5)), "told")).await.unwrap();
+        mem.add_task(&format!("Ravi's birthday on {}", on(5)), "medium", None).await.unwrap();
+        let up = conv.run_agent_tool("upcoming", &serde_json::json!({"days": 7})).await;
+        assert!(up.contains("Neighbour Arun's birthday"), "a told date is missing: {up}");
+        assert!(!up.contains("Meera") && !up.contains("Tanvi"), "a guess was listed as coming up: {up}");
+        assert!(!up.contains("Ishaan"), "ten days out in a seven-day list: {up}");
+        assert_eq!(up.matches("Ravi's birthday").count(), 1, "one occasion, two rows: {up}");
+        let member = TurnIdentity::new("asha", false, mind_types::OutputScope::HouseholdMember);
+        let theirs = conv.run_agent_tool_as("upcoming", &serde_json::json!({"days": 7}), &member).await;
+        assert!(!theirs.contains("Arun"), "a member saw the primary's private date: {theirs}");
+    }
+
+    /// E.SPINE1: `upcoming` lists every item -- dated and undated reminders, seven of them when
+    /// there are seven -- and says so when there is nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn upcoming_lists_everything_coming_up() {
+        let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+        let memarc: Arc<dyn MemoryFacade> = Arc::new(mem);
+        let pool = InferencePool::new(Arc::new(mind_inference::ScriptedLLM::new("")) as Arc<dyn LLMBackend>, 1);
+        let conv = ConversationEngine::new(memarc.clone(), pool, "YM");
+        let none = conv.run_agent_tool("upcoming", &serde_json::json!({})).await;
+        // E.REM2: today first, so "tomorrow" has a reference.
+        assert!(none.starts_with("Today is ") && none.contains("Nothing in the next"), "{none}");
+        let now = chrono::Utc::now().timestamp_millis() as u64;
+        let day = 86_400_000u64;
+        let errands = ["Call the bank", "Return the library books", "Book the car service", "Pay the water bill", "Collect the dry cleaning", "Renew the gym pass", "Order printer ink"];
+        for (i, e) in errands.iter().enumerate() {
+            memarc.add_task(e, "medium", Some(now + (i as u64 + 1) * (day / 2))).await.unwrap();
+        }
+        memarc.add_task("Sort out the passport photos", "medium", None).await.unwrap();
+        let all = conv.run_agent_tool("upcoming", &serde_json::json!({"days": 7})).await;
+        for e in errands {
+            assert!(all.contains(e), "{e} missing: {all}");
+        }
+        assert!(all.contains("Open reminders with no date") && all.contains("Sort out the passport photos"), "{all}");
+    }
+
+    /// E.CAL1: an engine whose desktop answers `os_act` with `replies`, in order.
+    async fn upcoming_with_desktop(replies: Vec<&str>) -> (String, usize) {
+        upcoming_with_desktop_and(replies, &[]).await
+    }
+
+    /// E.CAL2c: the same, with `open` undated reminders kept.
+    async fn upcoming_with_desktop_and(replies: Vec<&str>, open: &[&str]) -> (String, usize) {
+        let (out, left, _) = upcoming_with_desktop_args(replies, open, serde_json::json!({})).await;
+        (out, left)
+    }
+
+    /// #60: the same, with the `upcoming` arguments given, and the `os_act` calls the desktop saw.
+    async fn upcoming_with_desktop_args(replies: Vec<&str>, open: &[&str], args: serde_json::Value) -> (String, usize, Vec<serde_json::Value>) {
+        let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+        for t in open {
+            mem.add_task(t, "medium", None).await.unwrap();
+        }
+        let pool = InferencePool::new(Arc::new(mind_inference::ScriptedLLM::new("")) as Arc<dyn LLMBackend>, 1);
+        let hub = Arc::new(mind_tools::McpHub::new());
+        hub.add_scripted_tool(
+            mind_tools::McpTool {
+                server: "yantrik-os".into(),
+                name: "os_act".into(),
+                description: format!("act on a desktop app {}", mind_tools::ON_THIS_COMPUTER),
+                read_only: false,
+                open_world: false,
+                destructive: false,
+                input_schema: serde_json::json!({"type": "object"}),
+            },
+            replies.into_iter().map(|r| Ok(r.to_string())).collect(),
+        )
+        .unwrap();
+        // The desktop Mind runs os_act through its harm-gated runtime, as here.
+        let executor = Arc::new(mind_tools::ToolActionExecutor::new().with_mcp_hub(hub.clone()));
+        let runtime: Arc<dyn ActionRuntime> = Arc::new(mind_governance::GovernedActionRuntime::new(
+            Arc::new(mind_governance::RealHarmGate::new()),
+            executor,
+            vec![Capability::LocalControl],
+        ));
+        let conv = ConversationEngine::new(Arc::new(mem) as Arc<dyn MemoryFacade>, pool, "YM").with_mcp(hub.clone()).with_runtime(runtime);
+        let out = conv.run_agent_tool("upcoming", &args).await;
+        let left = hub.scripted_responses_remaining("mcp.yantrik-os.os_act").unwrap_or(99);
+        let calls = hub.scripted_calls().iter().filter(|(t, _)| t.ends_with("os_act")).map(|(_, a)| a.clone()).collect();
+        (out, left, calls)
+    }
+
+    /// E.CAL2c (541: "Nothing is scheduled for you this week" beside a listed event): next to a
+    /// calendar that lists events, the reminder section is scoped as mine.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn beside_listed_events_the_reminders_are_scoped() {
+        let event = r#"[{"id":"e1","title":"Trip reminder -- Dallas tomorrow","start":"2026-10-16T18:00:00","end":"2026-10-16T18:30:00","is_all_day":false}]"#;
+        let (out, _) = upcoming_with_desktop_and(vec![event], &["Call Arun about the visa"]).await;
+        assert!(out.contains("On your calendar:") && out.contains("My reminders, next 7 days: none."), "{out}");
+        assert!(!out.contains("Next 7 days: nothing dated"), "{out}");
+    }
+
+    /// E.CAL1 (541: the desktop calendar's trip reminder missed 8 of 8): `upcoming` reads the
+    /// desktop calendar, starts calendar-service once when it has no socket, and says so when the
+    /// calendar cannot be read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn upcoming_reads_the_desktop_calendar() {
+        let event = r#"[{"id":"e1","title":"Trip reminder -- Dallas tomorrow","start":"2026-10-16T18:00:00","end":"2026-10-16T18:30:00","is_all_day":false}]"#;
+        let (out, left) = upcoming_with_desktop(vec![event]).await;
+        // (Whether it reads "18:00" or "earlier today 18:00 (already past)" depends on the clock: E.CAL3.)
+        assert!(out.contains("On your calendar:") && out.contains("18:00") && out.contains("\"Trip reminder -- Dallas tomorrow\""), "{out}");
+        assert_eq!(left, 0);
+        let (out, left) = upcoming_with_desktop(vec!["calendar is closed (no socket)", "{\"service\":\"calendar\",\"state\":\"started\"}", event]).await;
+        assert!(out.contains("Trip reminder -- Dallas tomorrow"), "{out}");
+        assert_eq!(left, 0, "start_service once, then list_events again");
+        let (out, _) = upcoming_with_desktop(vec!["something unexpected"]).await;
+        // E.CAL1b: what could not be read comes first, and nothing below is called the whole week.
+        let after_today = out.lines().nth(1).unwrap_or("");
+        assert!(after_today.starts_with("The desktop calendar could not be read") && after_today.contains("say that first"), "{out}");
+        assert!(out.contains("No reminders of mine in the next") && !out.contains("Nothing"), "{out}");
+    }
+
+    /// E.SPINE1: the switch takes the ambient upcoming blocks out of the turn's prompt.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_ambient_upcoming_blocks_follow_the_switch() {
+        async fn prompt_with(on: bool) -> String {
+            let seen = Arc::new(StdMutex::new(Vec::new()));
+            let script = Script { at: AtomicUsize::new(0), steps: vec![Step::Fail], seen: seen.clone(), timeouts: Arc::new(StdMutex::new(Vec::new())) };
+            let model: Arc<dyn LLMBackend> = Arc::new(script);
+            let pool = InferencePool::new(Arc::clone(&model), 1).with_provider("script").with_private_backend(model, "script");
+            let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+            let memarc: Arc<dyn MemoryFacade> = Arc::new(mem);
+            memarc.add_task("Call the bank", "medium", None).await.unwrap();
+            let conv = ConversationEngine::new(memarc, pool, "YM").with_ambient_upcoming(on);
+            let _ = conv.agent_loop_for_eval("What's the weather like?", &TurnIdentity::primary()).await;
+            let prompts = seen.lock().unwrap().clone();
+            prompts.first().cloned().unwrap_or_default()
+        }
+        assert!(prompt_with(true).await.contains("Open reminders you're carrying"), "on: the block is there");
+        let off = prompt_with(false).await;
+        assert!(!off.contains("Open reminders you're carrying") && !off.contains("Next 7 days:"), "{off:.600}");
+    }
+
+    /// E.SPINE1: the native add_reminder description says what the prose says.
+    #[test]
+    fn the_native_add_reminder_description_is_asked_for() {
+        let s = tool_catalog::tool_schemas("", "");
+        let d = s.iter().find(|x| x["function"]["name"] == "add_reminder").unwrap()["function"]["description"].as_str().unwrap().to_string();
+        assert!(d.contains("asked for") && !d.contains("follow up"), "{d}");
+        assert!(s.iter().any(|x| x["function"]["name"] == "upcoming"), "upcoming has a native schema");
+    }
+
+    async fn schemas_offered(stable: bool, asks: &[&str]) -> (Vec<Vec<String>>, Vec<String>, String) {
+        let names = Arc::new(StdMutex::new(Vec::new()));
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let inner = Script { at: AtomicUsize::new(0), steps: vec![], seen: seen.clone(), timeouts: Arc::new(StdMutex::new(Vec::new())) };
+        let model: Arc<dyn LLMBackend> = Arc::new(SchemasSeen { inner, names: names.clone() });
+        let pool = InferencePool::new(Arc::clone(&model), 1).with_provider("script").with_private_backend(model, "script");
+        let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+        let conv = ConversationEngine::new(Arc::new(mem) as Arc<dyn MemoryFacade>, pool, "YM").with_stable_schemas(stable);
+        let catalog = conv.offered_catalog();
+        for ask in asks {
+            let _ = conv.agent_loop_for_eval(ask, &TurnIdentity::primary()).await;
+        }
+        let names = names.lock().unwrap().clone();
+        let prompts = seen.lock().unwrap().clone();
+        (names, prompts, catalog)
+    }
+
+    /// E.PREFIX1b (E.PREFIX1a's baseline: the per-ask schemas are where two turns first differ): with
+    /// stable schemas on, every ask is offered the same block, and a tool picked for the ask is in
+    /// the prose instead; off, it is in the schemas as before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stable_schemas_offer_one_block_and_keep_the_picked_tool_in_the_prose() {
+        let weather = "What's the weather in Dallas this weekend?";
+        let (_, _, catalog) = schemas_offered(false, &[]).await;
+        let name_of = |s: &serde_json::Value| s["function"]["name"].as_str().unwrap_or("").to_string();
+        let fixed: Vec<String> = tool_catalog::tool_schemas("", &catalog).iter().map(name_of).collect();
+        let picked: Vec<String> = tool_catalog::tool_schemas(weather, &catalog).iter().map(name_of).filter(|n| !fixed.contains(n)).collect();
+        assert!(!picked.is_empty(), "the weather ask picks no tool beyond the fixed set: precondition");
+
+        let (on, prompts, _) = schemas_offered(true, &[weather, "Remember that Kiran's recital is on 6 December"]).await;
+        assert!(on.len() >= 2, "{on:?}");
+        assert!(on.windows(2).all(|w| w[0] == w[1]), "the blocks differ between asks: {on:?}");
+        assert!(picked.iter().all(|p| !on[0].contains(p)), "a picked tool kept its schema: {picked:?}");
+        let first = prompts.iter().find(|p| p.contains("Dallas")).expect("the weather ask's prompt");
+        assert!(picked.iter().all(|p| first.contains(&format!("- {p}"))), "a picked tool is missing from the prose: {picked:?}");
+
+        let (off, _, _) = schemas_offered(false, &[weather]).await;
+        assert!(picked.iter().all(|p| off[0].contains(p)), "off, the picked tool should have its schema: {off:?}");
+    }
+
+    /// E.PACE1b: the script, recording each call's effort and whether it offered tools.
+    struct EffortSeen {
+        inner: Script,
+        calls: Arc<StdMutex<Vec<(bool, Option<String>)>>>,
+    }
+    impl LLMBackend for EffortSeen {
+        fn chat(&self, m: &[ChatMessage], c: &GenerationConfig, t: Option<&[serde_json::Value]>) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            self.calls.lock().unwrap().push((t.is_some_and(|t| !t.is_empty()), c.effort.clone()));
+            self.inner.chat(m, c, t)
+        }
+        fn chat_streaming(&self, m: &[ChatMessage], c: &GenerationConfig, t: Option<&[serde_json::Value]>, _: &mut dyn FnMut(&str)) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            self.chat(m, c, t)
+        }
+        fn count_tokens(&self, t: &str) -> anyhow::Result<usize> {
+            Ok(t.len() / 4)
+        }
+        fn backend_name(&self) -> &str {
+            "effort-seen"
+        }
+    }
+
+    /// E.PACE1b (VM 541): on the gateway, the Mind's own tool steps go at "easy" when the person
+    /// picked no effort; compose, written from the work log, is sent none -- plain, and streamed to a
+    /// progress channel as the desktop's turns are.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tool_steps_go_at_easy_and_compose_does_not() {
+        effort_run(false).await;
+        effort_run(true).await;
+    }
+
+    /// E.PACE2: with compose's own effort set, compose goes at it too -- plain and streamed -- and the
+    /// person's pick still wins over it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compose_goes_at_its_own_effort_when_set() {
+        for streamed in [false, true] {
+            let calls = effort_calls(streamed, Some("easy"), "").await;
+            let compose: Vec<_> = calls.iter().filter(|(tools, _)| !*tools).collect();
+            assert!(!compose.is_empty() && compose.iter().all(|(_, e)| e.as_deref() == Some("easy")), "streamed {streamed}: {calls:?}");
+        }
+        let calls = effort_calls(false, Some("easy"), "high").await;
+        assert!(calls.iter().any(|(tools, _)| !*tools), "{calls:?}");
+        assert!(calls.iter().all(|(_, e)| e.as_deref() == Some("high")), "the person's pick lost: {calls:?}");
+    }
+
+    async fn effort_run(streamed: bool) {
+        let calls = effort_calls(streamed, None, "").await;
+        let steps: Vec<_> = calls.iter().filter(|(tools, _)| *tools).collect();
+        let compose: Vec<_> = calls.iter().filter(|(tools, _)| !*tools).collect();
+        assert!(!steps.is_empty() && steps.iter().all(|(_, e)| e.as_deref() == Some("easy")), "{calls:?}");
+        assert!(!compose.is_empty(), "no compose call was made (streamed: {streamed}): {calls:?}");
+        assert!(compose.iter().all(|(_, e)| e.is_none()), "compose was sent an effort (streamed: {streamed}): {calls:?}");
+    }
+
+    async fn effort_calls(streamed: bool, compose_effort: Option<&str>, person: &str) -> Vec<(bool, Option<String>)> {
+        let calls = Arc::new(StdMutex::new(Vec::new()));
+        let inner = Script {
+            at: AtomicUsize::new(0),
+            steps: vec![Step::Call("remember", serde_json::json!({"text": "Priya likes green tea"})), Step::Fail],
+            seen: Arc::new(StdMutex::new(Vec::new())),
+            timeouts: Arc::new(StdMutex::new(Vec::new())),
+        };
+        let model: Arc<dyn LLMBackend> = Arc::new(EffortSeen { inner, calls: calls.clone() });
+        let pool = InferencePool::new(Arc::clone(&model), 1)
+            .with_provider("yantrik-gateway:picked")
+            .with_private_backend(model, "yantrik-gateway:picked");
+        let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+        let conv = ConversationEngine::new(Arc::new(mem) as Arc<dyn MemoryFacade>, pool, "YM")
+            .with_compose_effort(compose_effort.map(String::from));
+        let who = TurnIdentity::primary();
+        let turn = mind_inference::with_effort(person.to_string(), conv.agent_loop_for_eval("Remember that Priya likes green tea", &who));
+        let (ptx, _prx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let _ = if streamed { crate::TURN_PROGRESS.scope(ptx, turn).await } else { turn.await };
+        let calls = calls.lock().unwrap().clone();
+        calls
+    }
+
+    /// E.OPT1b: one chat turn, optionally with files attached; the reply and the model's prompts.
+    async fn picture_turn(attached: Option<String>) -> (String, Vec<String>) {
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let script = Script { at: AtomicUsize::new(0), steps: vec![], seen: seen.clone(), timeouts: Arc::new(StdMutex::new(Vec::new())) };
+        let script: Arc<dyn LLMBackend> = Arc::new(script);
+        let pool = InferencePool::new(Arc::clone(&script), 1).with_provider("script").with_private_backend(script, "script");
+        let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+        let conv = ConversationEngine::new(Arc::new(mem) as Arc<dyn MemoryFacade>, pool, "YM");
+        let reply = crate::with_attachments(attached, conv.handle_turn_as_counted("What is in this picture?", TurnIdentity::primary()))
+            .await
+            .unwrap_or_else(|e| format!("ERR {e}"));
+        let prompts = seen.lock().unwrap().clone();
+        (reply, prompts)
+    }
+
+    /// E.OPT1b (VM 541): a PNG attached to "What is in this picture?" reaches the model with the
+    /// attachment's own account of it; the photo follow-up does not take the turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_attached_picture_is_not_taken_by_the_photo_guess() {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        let png = [0x89u8, b'P', b'N', b'G', 0, 1, 2, 3];
+        let sha: String = sha2::Sha256::digest(png).iter().map(|b| format!("{b:02x}")).collect();
+        let options = serde_json::json!({"attachments": [{
+            "name": "picture.png", "mime": "image/png", "size": png.len(), "sha256": sha,
+            "content_b64": base64::engine::general_purpose::STANDARD.encode(png),
+        }]});
+        let section = crate::render_attachments(&options);
+        let (reply, prompts) = picture_turn(section).await;
+        assert!(!reply.contains("working set"), "the photo guess took the turn: {reply}");
+        assert!(
+            prompts.iter().any(|p| p.contains("picture.png (image/png, 8 bytes): attached, but this Mind cannot read this kind of file yet.")),
+            "the model never saw the attachment's account"
+        );
+        // Without a file, the same words still go to the photo follow-up.
+        let (plain, _) = picture_turn(None).await;
+        assert!(plain.contains("working set"), "the photo follow-up regressed: {plain}");
+    }
+
+    /// E.LOOP9 (VM 541, 1ca45b0): one note made, then the same title twice more with new wording --
+    /// one call reaches the desktop, and the model is told the note exists.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_note_made_once_is_not_made_again_in_new_words() {
+        let note = |text: &str| Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "notes", "action": "new_note", "args": {"title": "Weekend packing list", "text": text}}));
+        let r = run(
+            vec![note("Clothes\n- socks"), note("Essentials\n- ID\n- Charger"), note("Packing\n- toothbrush")],
+            vec!["Notes is open."],
+            vec!["Done \u{2014} Notes \u{2014} \"Weekend packing list\" open (2 lines, saved) accepted: True, settled: True"],
+        )
+        .await;
+        assert_eq!(acts_reached(&r).len(), 1, "the note was made again: {:?}", r.reached);
+        assert!(r.prompts.iter().any(|p| p.contains("already made this item")), "the model was not told");
+    }
+
+    /// E.LOOP9 (VM 541): fetches the egress guard refuses -- addresses no search listed -- are wasted
+    /// steps; two in a row end the loop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refused_fetches_stop_the_loop() {
+        let fetch = |u: &str| Step::Call("web_fetch", serde_json::json!({"url": u}));
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let script = Script {
+            at: AtomicUsize::new(0),
+            steps: vec![
+                fetch("https://askweather.ai/dallas-tx/weather-this-weekend"),
+                fetch("https://weather.example/dallas"),
+                fetch("https://askweather.ai/dallas-tx/weather-this-weekend"),
+                fetch("https://weather.example/dallas"),
+            ],
+            seen: seen.clone(),
+            timeouts: Arc::new(StdMutex::new(Vec::new())),
+        };
+        let script: Arc<dyn LLMBackend> = Arc::new(script);
+        let pool = InferencePool::new(Arc::clone(&script), 1).with_provider("script").with_private_backend(script, "script");
+        let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+        let conv = ConversationEngine::new(Arc::new(mem) as Arc<dyn MemoryFacade>, pool, "YM")
+            .with_web(Arc::new(mind_tools::ScriptedFetcher::new("a page")))
+            .with_egress(Arc::new(mind_governance::egress::EgressBroker::open(std::env::temp_dir(), false)));
+        let _ = conv.agent_loop_for_eval("What's the weather in Dallas this weekend?", &TurnIdentity::primary()).await;
+        let prompts = seen.lock().unwrap().clone();
+        assert!(prompts.iter().any(|p| p.contains("[1] web_fetch ->")), "the second fetch was not refused and logged: {:?}", prompts.last());
+        assert!(!prompts.iter().any(|p| p.contains("[2] web_fetch ->")), "a third refused fetch was tried");
+    }
+
+    /// E.VOICE4: the script, streaming each reply's text to the step's token sink as a model would.
+    struct Streams(Script);
+    impl LLMBackend for Streams {
+        fn chat(&self, m: &[ChatMessage], c: &GenerationConfig, t: Option<&[serde_json::Value]>) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            self.0.chat(m, c, t)
+        }
+        fn chat_streaming(&self, m: &[ChatMessage], c: &GenerationConfig, t: Option<&[serde_json::Value]>, on: &mut dyn FnMut(&str)) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            let r = self.0.chat(m, c, t)?;
+            for w in r.text.split_inclusive(' ') {
+                on(w);
+            }
+            Ok(r)
+        }
+        fn count_tokens(&self, t: &str) -> anyhow::Result<usize> {
+            Ok(t.len() / 4)
+        }
+        fn backend_name(&self) -> &str {
+            "streams"
+        }
+    }
+
+    /// E.VOICE4: the words a turn streamed to the desktop.
+    async fn streamed_words(steps: Vec<Step>) -> String {
+        let script = Script { at: AtomicUsize::new(0), steps, seen: Arc::new(StdMutex::new(Vec::new())), timeouts: Arc::new(StdMutex::new(Vec::new())) };
+        let model: Arc<dyn LLMBackend> = Arc::new(Streams(script));
+        let pool = InferencePool::new(Arc::clone(&model), 1).with_provider("script").with_private_backend(model, "script");
+        let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+        let conv = ConversationEngine::new(Arc::new(mem) as Arc<dyn MemoryFacade>, pool, "YM");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<crate::AnswerDelta>();
+        let who = TurnIdentity::primary();
+        let _ = crate::TURN_ANSWER.scope(tx, conv.agent_loop_for_eval("What is on my list?", &who)).await;
+        let mut words = String::new();
+        while let Ok(d) = rx.try_recv() {
+            if let crate::AnswerDelta::Text(t) = d {
+                words.push_str(&t);
+            }
+        }
+        words
+    }
+
+    /// E.VOICE4 (VM 541): once a tool has run, a step's words may still be replaced, so none are
+    /// streamed; a turn answered at its first step still streams.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nothing_streams_once_a_tool_has_run() {
+        let direct = streamed_words(vec![Step::Say("Your list has three things on it. Milk is first.")]).await;
+        assert!(direct.contains("Your list has three things on it."), "a direct answer no longer streams: {direct:?}");
+        let after_tool = streamed_words(vec![
+            Step::Call("remember", serde_json::json!({"text": "the list has milk"})),
+            Step::Say("Your list has three things on it. Milk is first."),
+        ])
+        .await;
+        assert_eq!(after_tool, "", "words were streamed after a tool ran");
+    }
+
+    /// E.VOICE5: compose is told the person never saw the work log. (Presence only -- whether the
+    /// model follows it is measured on VM 541.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compose_is_told_to_speak_plainly() {
+        let r = run(
+            vec![Step::Call("mcp.yantrik-os.os_describe", serde_json::json!({"app": "editor"})), Step::Fail],
+            vec![EDITOR],
+            vec!["UNUSED"],
+        )
+        .await;
+        assert!(r.prompts.iter().any(|p| p.contains(crate::COMPOSE_PLAIN_WORDS)), "compose was not told");
+        // E.VOICE8 (520: "One thing I didn't do: nothing else was asked…"): what was ASKED and not
+        // done is said; what was not asked is not.
+        let compose = r.prompts.iter().find(|p| p.contains(crate::COMPOSE_PLAIN_WORDS)).unwrap();
+        assert!(compose.contains("anything they asked for") && compose.contains("say nothing about things they did not ask for"), "{compose}");
+        assert!(compose.contains("if something they asked for was not done, say so plainly"), "{compose}");
+        assert!(!compose.contains("what you did and did not do") && !compose.contains("anything else, say plainly"), "{compose}");
+        // E.PLAIN1 (541, turn 823): a declined card was answered with the example's reason verbatim --
+        // "I needed your OK ... and I didn't get it in time". The reason is the one in the notes.
+        assert!(compose.contains("the reason your notes give, never a guessed one"), "{compose}");
+        assert!(!compose.contains("didn't get it in time"), "a concrete reason to copy is back: {compose}");
+    }
+
+    /// E.CITE1: a model that plays tool steps, writes compose's answer, and answers the work-log check.
+    struct Checked {
+        steps: StdMutex<Vec<Step>>,
+        checks: Arc<StdMutex<usize>>,
+    }
+    impl LLMBackend for Checked {
+        fn chat(&self, m: &[ChatMessage], _c: &GenerationConfig, tools: Option<&[serde_json::Value]>) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            let all: String = m.iter().map(|x| x.content.clone()).collect::<Vec<_>>().join("\n");
+            let offered = tools.is_some_and(|t| !t.is_empty());
+            let (text, tool_calls) = if all.contains("You check an answer against its source") {
+                *self.checks.lock().unwrap() += 1;
+                (r#"{"unsupported":[2]}"#.to_string(), vec![])
+            } else if offered {
+                let mut steps = self.steps.lock().unwrap();
+                match (!steps.is_empty()).then(|| steps.remove(0)) {
+                    Some(Step::Call(n, a)) => (String::new(), vec![yantrik_ml::ToolCall { name: n.to_string(), arguments: a }]),
+                    Some(Step::Fail) => anyhow::bail!("the endpoint stopped answering"),
+                    _ => ("done".to_string(), vec![]),
+                }
+            } else {
+                ("Your disk is 72% full. Firefox uses the most memory. Want me to open System Monitor?".to_string(), vec![])
+            };
+            Ok(yantrik_ml::LLMResponse { thinking: String::new(), text, prompt_tokens: 0, completion_tokens: 0, tool_calls, api_tool_calls: vec![], stop_reason: "stop".into() })
+        }
+        fn chat_streaming(&self, m: &[ChatMessage], c: &GenerationConfig, t: Option<&[serde_json::Value]>, _: &mut dyn FnMut(&str)) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            self.chat(m, c, t)
+        }
+        fn count_tokens(&self, t: &str) -> anyhow::Result<usize> {
+            Ok(t.len() / 4)
+        }
+        fn backend_name(&self) -> &str {
+            "checked"
+        }
+    }
+
+    /// E.CITE1 (VM 541): after a tool turn the reply is compose's own text with the one unsupported
+    /// sentence dropped -- not a second answer in the check's voice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_reply_is_compose_minus_what_the_log_does_not_support() {
+        let checks = Arc::new(StdMutex::new(0usize));
+        let model: Arc<dyn LLMBackend> = Arc::new(Checked {
+            steps: StdMutex::new(vec![Step::Call("remember", serde_json::json!({"text": "disk is 72% full"})), Step::Fail]),
+            checks: checks.clone(),
+        });
+        let pool = InferencePool::new(Arc::clone(&model), 1).with_provider("script").with_private_backend(model, "script");
+        struct NoHost;
+        #[async_trait::async_trait]
+        impl mind_recipes::RecipeHost for NoHost {
+            async fn call_tool(&self, _tool: &str, _args: &serde_json::Value) -> anyhow::Result<String> {
+                anyhow::bail!("no tools in this test")
+            }
+        }
+        let recipes = Arc::new(mind_recipes::RecipeEngine::new(pool.clone(), Arc::new(NoHost), "YM"));
+        let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+        let conv = ConversationEngine::new(Arc::new(mem) as Arc<dyn MemoryFacade>, pool, "YM").with_recipes(recipes);
+        let reply = conv.agent_loop_for_eval("How full is my disk?", &TurnIdentity::primary()).await.unwrap_or_default();
+        assert_eq!(*checks.lock().unwrap(), 1, "the work-log check did not run once: {reply}");
+        // E.OFFER1: the trailing unasked offer ("Want me to open System Monitor?") is trimmed.
+        assert!(reply.starts_with("Your disk is 72% full.") && !reply.contains("Want me to open"), "{reply}");
+        assert!(!reply.contains("Firefox") && !reply.to_lowercase().contains("source"), "{reply}");
+    }
+
+    /// E.MAP1, through the loop: the desktop's own list reaches every step's prompt, from one
+    /// `os_apps` call across two turns; a desktop with no catalogue keeps the hand list.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_prompt_carries_the_desktops_own_app_list() {
+        const CATALOG: &str = include_str!("../fixtures/desktop/os_apps_catalog_520_pr1065.txt");
+        const OLD: &str = include_str!("../fixtures/desktop/os_apps_185b4c0.txt");
+        let run = |apps: &'static str| async move {
+            let seen = Arc::new(StdMutex::new(Vec::new()));
+            let script: Arc<dyn LLMBackend> = Arc::new(Script {
+                at: AtomicUsize::new(0),
+                steps: vec![Step::Call("discover_tools", serde_json::json!({"query": "search email"})), Step::Say("Nothing fits."), Step::Say("Hello.")],
+                seen: seen.clone(),
+                timeouts: Arc::new(StdMutex::new(Vec::new())),
+            });
+            let pool = InferencePool::new(Arc::clone(&script), 1).with_provider("script").with_private_backend(script, "script");
+            let hub = Arc::new(mind_tools::McpHub::new());
+            let tool = |name: &str| mind_tools::McpTool {
+                server: "yantrik-os".into(),
+                name: name.into(),
+                description: format!("{name} on this computer"),
+                read_only: true,
+                open_world: false,
+                destructive: false,
+                input_schema: serde_json::json!({"type": "object"}),
+            };
+            hub.add_scripted_tool(tool("os_apps"), vec![Ok(apps.to_string()), Ok(apps.to_string())]).unwrap();
+            hub.add_scripted_tool(tool("os_describe"), vec![Ok("x".to_string())]).unwrap();
+            hub.add_scripted_tool(tool("os_act"), vec![Ok("x".to_string())]).unwrap();
+            let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+            let conv = ConversationEngine::new(mem, pool, "YM").with_mcp(hub.clone());
+            let _ = conv.agent_loop_for_eval("Search my email for cafe", &TurnIdentity::primary()).await;
+            let _ = conv.agent_loop_for_eval("Hello", &TurnIdentity::primary()).await;
+            let calls = hub.scripted_calls().iter().filter(|(t, _)| t.ends_with("os_apps")).count();
+            let prompts = seen.lock().unwrap().clone();
+            (calls, prompts)
+        };
+        let (calls, prompts) = run(CATALOG).await;
+        assert_eq!(calls, 1, "one read across two turns");
+        assert!(prompts[0].contains("browser (not described): the web") && prompts[0].contains("email: read and send mail"), "the place line lacks the list");
+        assert!(!prompts[0].contains("the calendar and notes are apps of their own"), "the hand list stayed");
+        let searched = prompts.iter().find(|p| p.contains("[0] discover_tools ->")).expect("the search reached the work log");
+        let answer = searched.split("[0] discover_tools -> ").nth(1).unwrap();
+        assert!(answer.starts_with("ON THIS COMPUTER"), "the note no longer leads: {answer}");
+        assert!(prompts.last().unwrap().contains("browser (not described): the web"), "the second turn lost the list");
+        // An older OS: asked once, no rows, the hand list.
+        let (calls, prompts) = run(OLD).await;
+        assert_eq!(calls, 1, "a read with no rows is not asked again at once");
+        assert!(prompts[0].contains("mail is the `email` app"), "the hand list is gone");
+    }
+
+    /// E.EGRESS8: a one-person desktop is not offered a family's Telegram photo share; off one it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_desktop_is_not_offered_the_family_photo_share() {
+        let script: Arc<dyn LLMBackend> = Arc::new(Script { at: AtomicUsize::new(0), steps: vec![], seen: Arc::new(StdMutex::new(Vec::new())), timeouts: Arc::new(StdMutex::new(Vec::new())) });
+        let engine = |desktop: bool| {
+            let pool = InferencePool::new(Arc::clone(&script), 1).with_provider("script").with_private_backend(Arc::clone(&script), "script");
+            let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+            let conv = ConversationEngine::new(mem, pool, "YM");
+            if !desktop {
+                return conv;
+            }
+            let hub = Arc::new(mind_tools::McpHub::new());
+            let tool = mind_tools::McpTool { server: "yantrik-os".into(), name: "os_act".into(), description: "x".into(), read_only: true, open_world: false, destructive: false, input_schema: serde_json::json!({"type": "object"}) };
+            hub.add_scripted_tool(tool, vec![Ok("x".to_string())]).unwrap();
+            conv.with_mcp(hub)
+        };
+        assert!(engine(false).offered_catalog().contains("share_with_member"), "off a desktop the offer stands");
+        assert!(!engine(true).offered_catalog().contains("share_with_member"), "a desktop was offered it");
+    }
+
+    /// E.ASKOK1, on the real check: the new action decides when it answers, with no describe; an older
+    /// OS's refusal leaves it to the old read; neither readable means no card.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn whether_a_card_may_go_up_is_read_from_the_action_made_for_it() {
+        const OFF: &str = "{\"on\": false, \"expires_in_secs\": null, \"means\": \"Off: approvals work as the mode says.\"}";
+        const ON: &str = "{\"on\": true, \"expires_in_secs\": 120, \"means\": \"On.\"}";
+        const OLD_OS: &str = "That didn't go through: yos: shell.app.act refused: unknown action 'approvals_test_state'";
+        let run = |act: &'static str, describe: &'static str| async move {
+            let hub = Arc::new(mind_tools::McpHub::new());
+            let tool = |name: &str| mind_tools::McpTool {
+                server: "yantrik-os".into(),
+                name: name.into(),
+                description: format!("{name} on this computer"),
+                read_only: true,
+                open_world: false,
+                destructive: false,
+                input_schema: serde_json::json!({"type": "object"}),
+            };
+            hub.add_scripted_tool(tool("os_describe"), vec![Ok(describe.to_string())]).unwrap();
+            hub.add_scripted_tool(tool("os_act"), vec![Ok(act.to_string())]).unwrap();
+            let script: Arc<dyn LLMBackend> = Arc::new(Script { at: AtomicUsize::new(0), steps: vec![], seen: Arc::new(StdMutex::new(Vec::new())), timeouts: Arc::new(StdMutex::new(Vec::new())) });
+            let pool = InferencePool::new(Arc::clone(&script), 1).with_provider("script").with_private_backend(script, "script");
+            let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+            let conv = ConversationEngine::new(mem, pool, "YM").with_mcp(hub.clone());
+            let off = conv.approvals_off_for_test(&TurnIdentity::primary()).await;
+            let described = hub.scripted_calls().iter().any(|(t, _)| t.ends_with("os_describe"));
+            (off, described)
+        };
+        let plainly_on = "{\n  \"approvals_off_for_test\": {\"expires_in_secs\": null, \"on\": false},\n}";
+        let test_run = "{\n  \"approvals_off_for_test\": {\"expires_in_secs\": null, \"on\": true},\n}";
+        assert_eq!(run(OFF, "UNUSED").await, (false, false), "the action says approvals work, so a card may go up");
+        assert_eq!(run(ON, "UNUSED").await, (true, false), "a test run has them off");
+        assert_eq!(run(OLD_OS, plainly_on).await, (false, true), "an older OS: the old read decides");
+        assert_eq!(run(OLD_OS, test_run).await, (true, true));
+        assert_eq!(run(OLD_OS, "Yantrik \u{2014} signatures only").await, (true, true), "neither says: no card");
+    }
+
+    /// E.RAN1, through the loop, on turn 76's real error: a compose that times out says so, with what ran.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_compose_that_times_out_says_it_ran_out_of_time() {
+        struct SlowCompose {
+            steps: StdMutex<Vec<Step>>,
+            error: &'static str,
+        }
+        impl LLMBackend for SlowCompose {
+            fn chat(&self, _m: &[ChatMessage], _c: &GenerationConfig, tools: Option<&[serde_json::Value]>) -> anyhow::Result<yantrik_ml::LLMResponse> {
+                if !tools.is_some_and(|t| !t.is_empty()) {
+                    anyhow::bail!("{}", self.error);
+                }
+                let mut steps = self.steps.lock().unwrap();
+                match (!steps.is_empty()).then(|| steps.remove(0)) {
+                    Some(Step::Call(n, a)) => Ok(yantrik_ml::LLMResponse { thinking: String::new(), text: String::new(), prompt_tokens: 0, completion_tokens: 0, tool_calls: vec![yantrik_ml::ToolCall { name: n.to_string(), arguments: a }], api_tool_calls: vec![], stop_reason: "stop".to_string() }),
+                    _ => anyhow::bail!("{}", self.error),
+                }
+            }
+            fn chat_streaming(&self, m: &[ChatMessage], c: &GenerationConfig, t: Option<&[serde_json::Value]>, _: &mut dyn FnMut(&str)) -> anyhow::Result<yantrik_ml::LLMResponse> {
+                self.chat(m, c, t)
+            }
+            fn count_tokens(&self, t: &str) -> anyhow::Result<usize> {
+                Ok(t.len() / 4)
+            }
+            fn backend_name(&self) -> &str {
+                "slow-compose"
+            }
+        }
+        let run = |error: &'static str| async move {
+            let note = serde_json::json!({"app": "notes", "action": "new_note", "args": {"title": "Checklist", "text": "water"}});
+            let model: Arc<dyn LLMBackend> = Arc::new(SlowCompose { steps: StdMutex::new(vec![Step::Call("mcp.yantrik-os.os_act", note)]), error });
+            let pool = InferencePool::new(Arc::clone(&model), 1).with_provider("script").with_private_backend(model, "script");
+            let hub = Arc::new(mind_tools::McpHub::new());
+            let tool = |name: &str| mind_tools::McpTool { server: "yantrik-os".into(), name: name.into(), description: "x".into(), read_only: true, open_world: false, destructive: false, input_schema: serde_json::json!({"type": "object"}) };
+            hub.add_scripted_tool(tool("os_describe"), vec![Ok("Notes\nrevision: 1\n{}".to_string()); 3]).unwrap();
+            hub.add_scripted_tool(tool("os_act"), vec![Ok("Done \u{2014} Notes \u{2014} \"Checklist\" open\naccepted: True, settled: True\nrevision: 2\n{}".to_string())]).unwrap();
+            let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+            let conv = ConversationEngine::new(mem, pool, "YM").with_mcp(hub);
+            conv.agent_loop_for_eval("Make a checklist note and plan my hike", &TurnIdentity::primary()).await.unwrap_or_default()
+        };
+        let slow = run("reading SSE line: timeout: global").await;
+        assert!(slow.contains("I ran out of time after 1 tool call,") && slow.contains("answering slowly"), "{slow}");
+        assert!(slow.contains("notes.new_note (Checklist)"), "what was done is not said: {slow}");
+        assert!(!slow.contains("couldn't write my reply"), "{slow}");
+        let down = run("connection refused").await;
+        assert!(!down.contains("ran out of time"), "another failure is not a timeout: {down}");
+    }
+
+    /// E.DONE1: a model that plays tool steps and answers the completion check from a list.
+    struct PartsChecked {
+        steps: StdMutex<Vec<Step>>,
+        verdicts: StdMutex<Vec<&'static str>>,
+        checks: Arc<StdMutex<usize>>,
+        seen: Arc<StdMutex<Vec<String>>>,
+    }
+    impl LLMBackend for PartsChecked {
+        fn chat(&self, m: &[ChatMessage], _c: &GenerationConfig, tools: Option<&[serde_json::Value]>) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            let all: String = m.iter().map(|x| x.content.clone()).collect::<Vec<_>>().join("\n");
+            self.seen.lock().unwrap().push(all.clone());
+            let (text, tool_calls) = if all.contains(crate::completion::SYSTEM) {
+                *self.checks.lock().unwrap() += 1;
+                let mut v = self.verdicts.lock().unwrap();
+                ((!v.is_empty()).then(|| v.remove(0)).unwrap_or("unusable").to_string(), vec![])
+            } else if tools.is_some_and(|t| !t.is_empty()) {
+                let mut steps = self.steps.lock().unwrap();
+                match (!steps.is_empty()).then(|| steps.remove(0)) {
+                    Some(Step::Call(n, a)) => (String::new(), vec![yantrik_ml::ToolCall { name: n.to_string(), arguments: a }]),
+                    Some(Step::Say(s)) => (s.to_string(), vec![]),
+                    Some(Step::Fail) => anyhow::bail!("the endpoint stopped answering"),
+                    None => ("done".to_string(), vec![]),
+                }
+            } else {
+                (COMPOSED.to_string(), vec![])
+            };
+            Ok(yantrik_ml::LLMResponse { thinking: String::new(), text, prompt_tokens: 0, completion_tokens: 0, tool_calls, api_tool_calls: vec![], stop_reason: "stop".to_string() })
+        }
+        fn chat_streaming(&self, m: &[ChatMessage], c: &GenerationConfig, t: Option<&[serde_json::Value]>, _: &mut dyn FnMut(&str)) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            self.chat(m, c, t)
+        }
+        fn count_tokens(&self, t: &str) -> anyhow::Result<usize> {
+            Ok(t.len() / 4)
+        }
+        fn backend_name(&self) -> &str {
+            "parts-checked"
+        }
+    }
+
+    struct PartsRun {
+        reply: String,
+        checks: usize,
+        acts: Vec<String>,
+        log: String,
+    }
+
+    async fn run_parts(on: bool, steps: Vec<Step>, verdicts: Vec<&'static str>, acts: Vec<&str>) -> PartsRun {
+        let checks = Arc::new(StdMutex::new(0usize));
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let model: Arc<dyn LLMBackend> = Arc::new(PartsChecked { steps: StdMutex::new(steps), verdicts: StdMutex::new(verdicts), checks: checks.clone(), seen: seen.clone() });
+        let pool = InferencePool::new(Arc::clone(&model), 1).with_provider("script").with_private_backend(model, "script");
+        let hub = Arc::new(mind_tools::McpHub::new());
+        let tool = |name: &str| mind_tools::McpTool {
+            server: "yantrik-os".into(),
+            name: name.into(),
+            description: format!("{name} on this computer"),
+            read_only: true,
+            open_world: false,
+            destructive: false,
+            input_schema: serde_json::json!({"type": "object"}),
+        };
+        hub.add_scripted_tool(tool("os_describe"), vec![Ok("Notes \u{2014} nothing open\nrevision: 1\n{}".to_string()); 6]).unwrap();
+        hub.add_scripted_tool(tool("os_act"), acts.iter().map(|a| Ok(a.to_string())).collect()).unwrap();
+        let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+        let conv = ConversationEngine::new(mem, pool, "YM").with_mcp(hub.clone()).with_completion_check(on);
+        let reply = conv.agent_loop_for_eval("Put the hike on my calendar and write me a checklist note", &TurnIdentity::primary()).await.unwrap_or_default();
+        let n = *checks.lock().unwrap();
+        let acts = hub.scripted_calls().iter().filter(|(t, _)| t.ends_with("os_act")).filter_map(|(_, a)| a["action"].as_str().map(str::to_string)).collect();
+        let log = seen.lock().unwrap().join("\n");
+        PartsRun { reply, checks: n, acts, log }
+    }
+
+    /// E.DONE1, through the loop. 541's turn 831 is the reason in `DROPPED`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn each_part_of_a_request_ends_done_or_with_a_real_reason() {
+        const DROPPED: &str = r#"{"parts":[{"part":"put the hike on my calendar","status":"done","reason":"none"},{"part":"write me a checklist note","status":"not_done","reason":"I don't have a tool for that"}],"unsupported":[1]}"#;
+        const ALL_DONE: &str = r#"{"parts":[{"part":"put the hike on my calendar","status":"done","reason":"none"},{"part":"write me a checklist note","status":"done","reason":"none"}],"unsupported":[]}"#;
+        const REFUSED_PART: &str = r#"{"parts":[{"part":"write me a checklist note","status":"not_done","reason":"said no"}],"unsupported":[]}"#;
+        const ADDED: &str = "Done \u{2014} Calendar \u{2014} 1 thing on day 7\naccepted: True, settled: True\nrevision: 2\n{}";
+        const NOTE: &str = "Done \u{2014} Notes \u{2014} \"Checklist\" open (3 lines, saved)\naccepted: True, settled: True\nrevision: 3\n{}";
+        const DECLINED: &str = "REFUSED \u{2014} nothing was run. refused: the person at the machine was asked to allow notes.new_note and said no. Nothing was run and nothing was changed.";
+        let add = || Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "calendar", "action": "add_event", "args": {"title": "Hike"}}));
+        let note = || Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "notes", "action": "new_note", "args": {"title": "Checklist", "text": "water"}}));
+
+        // Dropped, sent back once, done.
+        let r = run_parts(true, vec![add(), Step::Say("The hike is on your calendar."), note(), Step::Say("Both are done.")], vec![DROPPED, ALL_DONE], vec![ADDED, NOTE]).await;
+        assert_eq!(r.acts, vec!["add_event", "new_note"], "the dropped part was not done: {}", r.reply);
+        assert_eq!(r.checks, 2);
+        assert!(r.log.contains("not done yet: write me a checklist note"), "the model was not told");
+        assert_eq!(r.reply, "Both are done.");
+
+        // Dropped twice: the answer stands, and says so. Never sent back a second time.
+        let r = run_parts(true, vec![add(), Step::Say("The hike is on your calendar."), Step::Say("It is on your calendar.")], vec![DROPPED, DROPPED], vec![ADDED]).await;
+        assert_eq!(r.checks, 2);
+        assert_eq!(r.reply, "It is on your calendar.\n\n(I did not finish: write me a checklist note.)");
+
+        // Not done for a reason the record gives: not sent back, nothing added.
+        let r = run_parts(true, vec![note(), Step::Say("You declined the note, so I did not make it.")], vec![REFUSED_PART], vec![DECLINED]).await;
+        assert_eq!(r.checks, 1, "a real reason was sent back");
+        assert_eq!(r.reply, "You declined the note, so I did not make it.");
+
+        // A check with no usable answer changes nothing.
+        let r = run_parts(true, vec![add(), Step::Say("The hike is on your calendar.")], vec!["I think it went fine."], vec![ADDED]).await;
+        assert_eq!(r.checks, 1);
+        assert_eq!(r.reply, "The hike is on your calendar.");
+
+        // Off, or a turn that used no tools: no call.
+        let r = run_parts(false, vec![add(), Step::Say("The hike is on your calendar.")], vec![DROPPED], vec![ADDED]).await;
+        assert_eq!((r.checks, r.reply.as_str()), (0, "The hike is on your calendar."));
+        let r = run_parts(true, vec![Step::Say("What date is the hike?")], vec![DROPPED], vec!["UNUSED"]).await;
+        assert_eq!(r.checks, 0, "nothing was done, so there is no record to hold it against");
+    }
+
+    /// E.ANS1 (E.CMP1 run 1, ask 6): the answer filed as `run_skill {"name":"answer"}` is the answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_filed_as_a_skill_is_the_answer() {
+        let r = run(
+            vec![Step::Call("run_skill", serde_json::json!({"name": "answer", "target": "AX-4471 is the confirmation number."}))],
+            vec!["UNUSED"],
+            vec!["UNUSED"],
+        )
+        .await;
+        assert_eq!(r.reply, "AX-4471 is the confirmation number.");
+        assert_eq!(r.prompts.len(), 1, "a second step or compose ran: {} model calls", r.prompts.len());
+        assert!(!r.reply.contains(COMPOSED), "compose ran");
+        assert_eq!(crate::answer_in_a_skill_call("run_skill", &serde_json::json!({"args": {"name": "weekly-report", "target": "x"}})), None);
+        assert_eq!(crate::answer_in_a_skill_call("run_skill", &serde_json::json!({"args": {"name": "answer"}})), None);
+        assert_eq!(crate::answer_in_a_skill_call("run_skill", &serde_json::json!({"args": {"name": " Answer ", "text": "hi there"}})).as_deref(), Some("hi there"));
+    }
+
+    /// E.ANS4 (541 turn 448: the reply was `{"text": "Added 'Spare socks' …"}`): an answer written
+    /// as JSON is delivered as its sentence; JSON with no sentence is no answer; prose is untouched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_written_as_json_is_delivered_as_its_sentence() {
+        let said = "Added 'Spare socks' to your Weekend packing list \u{2014} it's now saved on disk.";
+        let target = serde_json::json!({ "text": said }).to_string();
+        let r = run(vec![Step::Call("run_skill", serde_json::json!({"name": "answer", "target": target}))], vec!["UNUSED"], vec!["UNUSED"]).await;
+        assert_eq!(r.reply, said);
+        let r = run(
+            vec![Step::Call("answer", serde_json::json!({"text": "{\"reply\": \"Your note is saved now.\"}"}))],
+            vec!["UNUSED"],
+            vec!["UNUSED"],
+        )
+        .await;
+        assert_eq!(r.reply, "Your note is saved now.");
+        // The same written out by hand, as a model without native tool calls does.
+        let r = run(
+            vec![Step::Say(r#"{"tool": "answer", "args": {"text": "{\"reply\": \"Your list is saved now.\"}"}}"#)],
+            vec!["UNUSED"],
+            vec!["UNUSED"],
+        )
+        .await;
+        assert_eq!(r.reply, "Your list is saved now.");
+        let r = run(vec![Step::Call("answer", serde_json::json!({"text": "{\"a\": 1}"}))], vec!["UNUSED"], vec!["UNUSED"]).await;
+        assert!(!r.reply.trim_start().starts_with('{'), "a JSON object was the reply: {}", r.reply);
+
+        let call = |a: serde_json::Value| crate::answer_in_a_skill_call("run_skill", &serde_json::json!({ "args": a }));
+        assert_eq!(call(serde_json::json!({"name": "answer", "target": "{\"a\": 1}"})), None);
+        assert_eq!(crate::unwrapped_answer("Use {name} in the template, then save it.").as_deref(), Some("Use {name} in the template, then save it."));
+        assert_eq!(crate::unwrapped_answer("{not json, just a brace} and words").as_deref(), Some("{not json, just a brace} and words"));
+        assert_eq!(crate::unwrapped_answer("{\"text\": \"{\\\"text\\\": \\\"Nested and saved now.\\\"}\"}").as_deref(), Some("Nested and saved now."));
+        assert_eq!(crate::unwrapped_answer("[1, 2]"), None);
+    }
+
+    /// E.CLAIM3 (541 A9: its own append called "already on your list -- nothing left to add"): a reply
+    /// that disowns this turn's own change goes back once; with nothing changed it stands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_turns_own_change_is_not_called_pre_existing() {
+        let disown = "That's already in your notes — nothing to add.";
+        // (A request that goes on, so E.LOOP12 does not stop at the write.)
+        let ask = "Remember that the plumber comes on Tuesday and tell me what else is on";
+        let wrote = Step::Call("remember", serde_json::json!({"text": "The plumber comes on Tuesday"}));
+        let r = run_with(ask, vec![wrote, Step::Say(disown), Step::Fail], vec!["UNUSED"], vec!["UNUSED"]).await;
+        assert!(r.prompts.iter().any(|p| p.contains(crate::CHANGE_DISOWNED)), "the disowning reply was not sent back");
+        let read = Step::Call("recall", serde_json::json!({"query": "plumber"}));
+        let r = run_with(ask, vec![read, Step::Say(disown), Step::Fail], vec!["UNUSED"], vec!["UNUSED"]).await;
+        assert!(!r.prompts.iter().any(|p| p.contains(crate::CHANGE_DISOWNED)), "sent back with nothing changed");
+        assert!(crate::claims_no_change("'Spare socks' is already on your Weekend packing list. Nothing left to add."));
+        assert!(!crate::claims_no_change("Added 'Spare socks' to your list."));
+    }
+
+    /// E.MEM3: the DMN's write is gated on "no hypothesis on this subject yet", and consolidation runs
+    /// before it adds a hunch (its model call keeps this a source check).
+    #[test]
+    fn the_dmn_does_not_store_a_hunch_it_already_holds() {
+        let src = include_str!("proactive.rs");
+        assert!(src.contains("self.memory.hypothesis_held(&statement).await"), "the write is not checked");
+        assert!(src.contains("if insight.len() > 8 && !held {"), "a held subject is still stored");
+        assert!(src.contains("self.memory.consolidate_hypotheses().await"), "consolidation does not run");
+    }
+
+    /// E.RECALL1 (E.HOLDOUT2 A4, both builds: "I don't know who looks after your plants" one turn after
+    /// it was told): a fact just told leads `recall` over older beliefs sharing a common word or a
+    /// name, and is found by a question that shares only its content words.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fact_just_told_leads_recall_over_older_noise() {
+        let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+        let facade: Arc<dyn MemoryFacade> = Arc::new(mem);
+        for i in 0..25 {
+            let noise = if i % 2 == 0 {
+                format!("Hypothesis {i}: Priya's birthday and Arun's housewarming land in the same month when the calendar is busy")
+            } else {
+                // Shares three common words with the second question ("away", "after", "when"), so
+                // only the stopwords keep it from outranking the fact.
+                format!("Hypothesis {i}: the user is away after work when the week is quiet")
+            };
+            facade
+                .remember_as_belief_scoped(
+                    BeliefAssertion { statement: noise, polarity: 1.0, weight: 0.8, source_event: None, provenance: "inferred".into() },
+                    mind_types::Scope::primary(),
+                )
+                .await
+                .unwrap();
+        }
+        let pool = InferencePool::new(Arc::new(mind_inference::ScriptedLLM::new("")) as Arc<dyn LLMBackend>, 1);
+        let conv = ConversationEngine::new(facade.clone(), pool, "YM");
+        let me = TurnIdentity::primary();
+        conv.run_agent_tool_as("remember", &serde_json::json!({"text": "User's neighbour Priya waters their plants when the user is travelling"}), &me).await;
+        let out = conv.run_agent_tool_as("recall", &serde_json::json!({"query": "neighbour Priya waters plants when travelling"}), &me).await;
+        assert!(out.lines().next().unwrap_or("").contains("waters their plants"), "the fact just told does not lead:\n{out}");
+        let out = conv.run_agent_tool_as("recall", &serde_json::json!({"query": "who looks after my plants when I'm away"}), &me).await;
+        assert!(out.contains("waters their plants"), "a question sharing only its content words misses it:\n{out}");
+    }
+
+    /// E.HEDGE1 (541 A4: "marking that date as uncertain … only one note on it"): a fact the person
+    /// told is recalled as told, not as a 0.50 posterior.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_told_fact_is_recalled_as_told() {
+        let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+        let pool = InferencePool::new(Arc::new(mind_inference::ScriptedLLM::new("")) as Arc<dyn LLMBackend>, 1);
+        let conv = ConversationEngine::new(Arc::new(mem) as Arc<dyn MemoryFacade>, pool, "YM");
+        let me = TurnIdentity::primary();
+        conv.run_agent_tool_as("remember", &serde_json::json!({"text": "Arjun's flight lands on 3 December"}), &me).await;
+        let out = conv.run_agent_tool_as("recall", &serde_json::json!({"query": "Arjun flight"}), &me).await;
+        let line = out.lines().find(|l| l.contains("Arjun's flight lands on 3 December")).unwrap_or_else(|| panic!("{out}"));
+        assert!(line.contains("(you told me)") && !line.contains("(belief 0."), "{line}");
+    }
+
+    /// E.CAL3b (541 A8: "the only upcoming calendar item … scheduled for today", past its label): a
+    /// timed event earlier today is not in `upcoming`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_past_event_is_not_offered_as_upcoming() {
+        let day = local_now().format("%Y-%m-%d").to_string();
+        let events = format!(
+            r#"[{{"title":"Breakfast meeting","start":"{day}T00:00:01","is_all_day":false}},{{"title":"Late call","start":"{day}T23:59:30","is_all_day":false}}]"#
+        );
+        let (out, _) = upcoming_with_desktop(vec![events.as_str()]).await;
+        assert!(!out.contains("Breakfast meeting"), "a past event was offered: {out}");
+        assert!(out.contains("Late call"), "{out}");
+    }
+
+    /// E.SPINE2 (E.MODEL2, every arm: December items in a this-week answer): every turn carries the
+    /// undated reminders and those due within 7 days, not one dated weeks away.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_turn_carries_only_reminders_due_soon_or_undated() {
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let script = Script { at: AtomicUsize::new(0), steps: vec![Step::Say("Okay.")], seen: seen.clone(), timeouts: Arc::new(StdMutex::new(Vec::new())) };
+        let model: Arc<dyn LLMBackend> = Arc::new(script);
+        let pool = InferencePool::new(Arc::clone(&model), 1).with_provider("script").with_private_backend(model, "script");
+        let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+        let now = ConversationEngine::now_ms();
+        let far = (local_now() + chrono::Duration::days(50)).format("%-d %B").to_string();
+        mem.add_task(&format!("Ask about Dev's surgery on {far}"), "medium", None).await.unwrap();
+        mem.add_task("Call the plumber about the leak", "medium", None).await.unwrap();
+        mem.add_task("Renew the car insurance", "medium", Some(now + 3 * 86_400_000)).await.unwrap();
+        mem.add_task("Book the venue for the reunion", "medium", Some(now + 40 * 86_400_000)).await.unwrap();
+        let conv = ConversationEngine::new(mem.clone(), pool, "YM");
+        let _ = conv.agent_loop_for_eval("What do I have coming up this week?", &TurnIdentity::primary()).await;
+        let prompt = seen.lock().unwrap().first().cloned().unwrap_or_default();
+        let block = prompt.split("Open reminders you're carrying for them:").nth(1).map(|b| b.split("\n\n").next().unwrap_or("")).unwrap_or("");
+        assert!(block.contains("Call the plumber"), "the undated reminder is not carried: {block:?}");
+        assert!(!block.contains("Dev's surgery"), "a reminder dated in its text 50 days out is carried: {block:?}");
+        assert!(!block.contains("Book the venue"), "a reminder due in 40 days is carried: {block:?}");
+
+        // The date reader takes the day-first forms, and the month at the end of the text.
+        let today = chrono::DateTime::parse_from_rfc3339("2026-10-16T12:00:00-05:00").unwrap();
+        let day = |s: &str| crate::parse_text_date_ms(s, &today).map(|ms| chrono::DateTime::from_timestamp_millis(ms).unwrap().with_timezone(today.offset()).format("%m-%d").to_string());
+        assert_eq!(day("Dev's surgery on 3 December").as_deref(), Some("12-03"));
+        assert_eq!(day("Rohan's exam on the 9th of December").as_deref(), Some("12-09"));
+        assert_eq!(day("wedding 19 Dec").as_deref(), Some("12-19"));
+        assert_eq!(day("Renew passport by December 3, please").as_deref(), Some("12-03"), "month-first still works");
+        assert_eq!(day("Call the plumber"), None);
+        assert_eq!(day("as soon as you may"), None);
+        assert_eq!(day("room 1203 December"), None, "a long number is not a day");
+    }
+
+    /// E.OFFER1 (Pranab, 17 Oct): a trailing unasked offer is trimmed; a retry after a failure, a
+    /// clarifying question and a lone offer stay; a reply ending in a multi-byte character is safe.
+    #[test]
+    fn a_trailing_unasked_offer_is_trimmed() {
+        let t = crate::trim_trailing_offer;
+        assert_eq!(t("Done — saved. Want me to set a reminder too?"), "Done — saved.");
+        assert_eq!(t("It's 72% full. Anything else?"), "It's 72% full.");
+        assert_eq!(t("Got it. I'm here if you need anything."), "Got it.");
+        assert_eq!(t("Good. Anything else on your mind tonight, or are we done for the day?"), "Good.");
+        assert_eq!(t("Done.\n\nWould you like me to add more? Let me know if so."), "Done.", "two trailing offers");
+        // (After other content, so the never-empty guard cannot be what keeps it.)
+        let retry = "The approval card timed out, so nothing ran. Want me to try again?";
+        assert_eq!(t(retry), retry);
+        assert_eq!(t("Which file do you mean?"), "Which file do you mean?");
+        assert_eq!(t("Want me to?"), "Want me to?", "never trimmed to nothing");
+        assert_eq!(t("Stretch break done 👍"), "Stretch break done 👍");
+        assert_eq!(t("All set — your list is saved. 👍"), "All set — your list is saved. 👍");
+        assert_eq!(t("Shall I add it to Monday or Tuesday?"), "Shall I add it to Monday or Tuesday?");
+
+        // E.OFFER1b: dc's three live misses on 541 (0db6883).
+        assert_eq!(
+            t("Arjun's flight lands on 3 December, the same day as Dev's surgery. If you're planning to be at the airport, let me know and I can help you think through the timing."),
+            "Arjun's flight lands on 3 December, the same day as Dev's surgery."
+        );
+        assert_eq!(t("Good — you're all caught up. I'll be here when you're ready."), "Good — you're all caught up.");
+        assert_eq!(t("I couldn't find that note. Want me to create it fresh? If so, tell me what the weekend is for."), "I couldn't find that note.");
+        // A clarifying request, and a conditional that follows no offer, stay.
+        assert_eq!(t("I found two lists. Let me know which file you mean."), "I found two lists. Let me know which file you mean.");
+        assert_eq!(t("The tests ran. If so, the build passes."), "The tests ran. If so, the build passes.");
+        assert_eq!(t("I'm happy to report the build passed."), "I'm happy to report the build passed.");
+        // E.HOLDOUT2 NEW A4: "If you'd like me to remember who it is…, just tell me…" got through.
+        assert_eq!(t("I don't have that yet. If you'd like me to remember who it is for next time, just tell me the name."), "I don't have that yet.");
+    }
+
+    /// E.OFFER1: at the reply exit, the trim runs before a system note is appended, and the stored
+    /// transcript has no offer either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_reply_and_its_record_carry_no_trailing_offer() {
+        let said = "Your disk is 72% full. Want me to clean up the cache?";
+        let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+        let script = Script { at: AtomicUsize::new(0), steps: vec![Step::Say(said)], seen: Arc::new(StdMutex::new(Vec::new())), timeouts: Arc::new(StdMutex::new(Vec::new())) };
+        let model: Arc<dyn LLMBackend> = Arc::new(script);
+        let pool = InferencePool::new(Arc::clone(&model), 1).with_provider("script").with_private_backend(model, "script");
+        let conv = ConversationEngine::new(mem.clone(), pool, "YM");
+        let reply = conv.agent_loop_for_eval("How full is my disk?", &TurnIdentity::primary()).await.unwrap();
+        assert_eq!(reply, "Your disk is 72% full.");
+        let stored = mem.recent_messages(5, &mind_types::AccessContext::operator_audit()).await.unwrap();
+        assert!(stored.iter().any(|(r, t)| r == "assistant" && t == "Your disk is 72% full."), "{stored:?}");
+        // A system note appended after the trim survives it.
+        let claim = "I wrote the cleanup script. Want me to run it?";
+        let r = run_with("Clean up my cache", vec![Step::Say(claim), Step::Say(claim)], vec!["UNUSED"], vec!["UNUSED"]).await;
+        assert!(r.reply.contains(crate::CHANGE_CORRECTION) && !r.reply.contains("Want me to run it"), "{}", r.reply);
+    }
+
+    /// E.CLAIM2: a model that plays tool steps and, at compose, claims a change.
+    struct ComposesClaim {
+        steps: StdMutex<Vec<Step>>,
+    }
+    impl LLMBackend for ComposesClaim {
+        fn chat(&self, _m: &[ChatMessage], _c: &GenerationConfig, tools: Option<&[serde_json::Value]>) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            let offered = tools.is_some_and(|t| !t.is_empty());
+            let (text, tool_calls) = if offered {
+                let mut steps = self.steps.lock().unwrap();
+                match (!steps.is_empty()).then(|| steps.remove(0)) {
+                    Some(Step::Call(n, a)) => (String::new(), vec![yantrik_ml::ToolCall { name: n.to_string(), arguments: a }]),
+                    _ => anyhow::bail!("the endpoint stopped answering"),
+                }
+            } else {
+                ("FINISHED: I wrote the save/load code into beatgrid.js and ran the page check.".to_string(), vec![])
+            };
+            Ok(yantrik_ml::LLMResponse { thinking: String::new(), text, prompt_tokens: 0, completion_tokens: 0, tool_calls, api_tool_calls: vec![], stop_reason: "stop".into() })
+        }
+        fn chat_streaming(&self, m: &[ChatMessage], c: &GenerationConfig, t: Option<&[serde_json::Value]>, _: &mut dyn FnMut(&str)) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            self.chat(m, c, t)
+        }
+        fn count_tokens(&self, t: &str) -> anyhow::Result<usize> {
+            Ok(t.len() / 4)
+        }
+        fn backend_name(&self) -> &str {
+            "composes-claim"
+        }
+    }
+
+    /// E.CLAIM2 (561, turn 178: "FINISHED … wrote the save/load code … ran the page check" after
+    /// nothing but reads): a claimed change needs a change this turn -- sent back once, then
+    /// corrected; compose's claim is corrected; a real change lets the claim stand.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_claimed_change_needs_a_change_this_turn() {
+        let claim = "FINISHED: I wrote the save/load code into beatgrid.js and ran the page check -- it came back clean.";
+        let ask = "Please make Beatgrid better by one step";
+        let read = || Step::Call("recall", serde_json::json!({"query": "beatgrid ideas"}));
+        let r = run_with(ask, vec![read(), Step::Say(claim), Step::Say(claim)], vec!["UNUSED"], vec!["UNUSED"]).await;
+        assert!(r.prompts.iter().any(|p| p.contains(crate::CHANGE_UNBACKED)), "not sent back");
+        assert!(r.reply.contains(crate::CHANGE_CORRECTION), "the repeated claim stood uncorrected: {}", r.reply);
+        // A real change this turn: the claim stands, and nothing is sent back.
+        let wrote = Step::Call("remember", serde_json::json!({"text": "Beatgrid's next idea is saving patterns"}));
+        let r = run_with(ask, vec![wrote, Step::Say(claim)], vec!["UNUSED"], vec!["UNUSED"]).await;
+        assert!(!r.prompts.iter().any(|p| p.contains(crate::CHANGE_UNBACKED)), "sent back after a real change");
+        assert!(!r.reply.contains(crate::CHANGE_CORRECTION), "{}", r.reply);
+        // No claim: untouched.
+        let r = run_with(ask, vec![read(), Step::Say("IDEAS.md lists three ideas; the first is saving patterns.")], vec!["UNUSED"], vec!["UNUSED"]).await;
+        assert!(!r.prompts.iter().any(|p| p.contains(crate::CHANGE_UNBACKED)) && !r.reply.contains(crate::CHANGE_CORRECTION));
+        // Compose's claim over reads only is corrected.
+        let model: Arc<dyn LLMBackend> = Arc::new(ComposesClaim { steps: StdMutex::new(vec![read(), Step::Fail]) });
+        let pool = InferencePool::new(Arc::clone(&model), 1).with_provider("script").with_private_backend(model, "script");
+        let conv = ConversationEngine::new(Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap()) as Arc<dyn MemoryFacade>, pool, "YM");
+        let reply = conv.agent_loop_for_eval(ask, &TurnIdentity::primary()).await.unwrap();
+        assert!(reply.contains(crate::CHANGE_CORRECTION), "compose's claim stood: {reply}");
+
+        // The classifiers.
+        for cmd in ["cat IDEAS.md", "ls && head -5 beatgrid.js", "git status", "grep -n save beatgrid.js | wc -l"] {
+            assert!(crate::desktop::read_only_command(cmd), "{cmd}");
+        }
+        for cmd in ["printf 'x' > beatgrid.js", "npm test", "cat a | tee b", "git commit -m x", "sed -i s/a/b/ f"] {
+            assert!(!crate::desktop::read_only_command(cmd), "{cmd}");
+        }
+        let run = |cmd: &str| serde_json::json!({"app": "shell", "action": "agent_run", "args": {"command": cmd}});
+        assert!(!crate::changed_something("mcp.yantrik-os.os_act", &run("cat IDEAS.md")));
+        assert!(crate::changed_something("mcp.yantrik-os.os_act", &run("printf x > f")));
+        assert!(crate::changed_something("mcp.yantrik-os.os_act", &serde_json::json!({"app": "editor", "action": "save"})));
+        assert!(!crate::changed_something("recall", &serde_json::json!({})));
+        assert!(crate::claims_a_change(claim) && crate::claims_a_change("I've added the button."));
+        assert!(!crate::claims_a_change("Your research finished; here is what it found."));
+        // E.CLAIM4 (520, turn 1118): content in the middle of a long reply is not a claim; its edges are.
+        let body = format!(
+            "A Detailed Guide to the Haiku Form\n\n1. What a Haiku Is\n{}Basho wrote the frog poem in 1686, and I added a line of my own reading here.\n{}",
+            "A haiku is a short poem of three lines. ".repeat(30),
+            "Seasonal words anchor the poem in time. ".repeat(30)
+        );
+        assert!(!crate::claims_a_change(&body), "an essay's content read as a claimed change");
+        assert!(crate::claims_a_change(&format!("I wrote the guide to ~/haiku.md.\n{body}")));
+        assert!(crate::claims_a_change(&format!("{body}\nI've saved it.")));
+    }
+
+    /// #59 (test VM, 5 Dec: "Make a note summarising this week's calendar" -> one `upcoming`, then
+    /// "I've made the note", with no note on disk): a reply that says something was made, sent, moved
+    /// or deleted needs a write call this turn. Sent back once; then the reply carries the correction
+    /// instead of standing as the claim. A real write lets it stand.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_note_claimed_after_only_a_read_is_not_sent_as_made() {
+        let claim = "I've made the note. Here's what it covers: Monday dentist, Tuesday standup, Friday dinner.";
+        let ask = "Make a note summarising this week's calendar";
+        let read = || Step::Call("upcoming", serde_json::json!({"days": 7}));
+        // (Spare steps: other nudges -- look at the desktop, the part not yet done -- take one each.)
+        let r = run_with(ask, vec![read(), Step::Say(claim), Step::Say(claim), Step::Say(claim), Step::Say(claim)], vec!["UNUSED"], vec!["UNUSED"]).await;
+        assert!(r.prompts.iter().any(|p| p.contains(crate::CHANGE_UNBACKED)), "the claim was not sent back");
+        assert_ne!(r.reply, claim, "the unbacked claim was sent as it was");
+        assert!(r.reply.contains(crate::CHANGE_CORRECTION), "the reply does not say nothing was written: {}", r.reply);
+        // Sent back, the model says plainly that it did not: that is sent as it is.
+        let plain = "I have not made the note yet; here is the summary.";
+        let r = run_with(ask, vec![read(), Step::Say(claim), Step::Say(plain), Step::Say(plain), Step::Say(plain)], vec!["UNUSED"], vec!["UNUSED"]).await;
+        assert!(r.reply.starts_with(plain) && !r.reply.contains(claim) && !r.reply.contains(crate::CHANGE_CORRECTION), "{}", r.reply);
+        // Sent back, the model does the write: the claim then stands.
+        let write = Step::Call("remember", serde_json::json!({"text": "This week: dentist, standup, dinner"}));
+        let r = run_with(ask, vec![read(), Step::Say(claim), write, Step::Say(claim)], vec!["UNUSED"], vec!["UNUSED"]).await;
+        // (A one-request turn ends at its write and is composed from the log: no correction on it.)
+        assert!(!r.reply.contains(crate::CHANGE_CORRECTION) && r.reply == "COMPOSED FROM THE WORK LOG", "{}", r.reply);
+        let looked: std::collections::BTreeMap<String, usize> = [("upcoming".to_string(), 1)].into();
+        // A read answer is left alone: a name that ends in "i", and things that happened in the world.
+        for said in [
+            "Ravi sent you the report on Monday.", "Ali moved the meeting to 3.", "Priti set it for Friday.", "Your wifi set up is done by IT.",
+            "The release has been moved to Tuesday.", "The invite has been sent by Sam.", "Meetings are now booked on Thursdays.",
+            "Here is the week. Ravi sent the agenda; the standup has been moved to 10.",
+            "Ravi wrote the agenda.", "Sam ran the standup.", "Your dentist appointment has been moved to Tuesday.",
+            "Your 3pm is now cancelled.", "Your 3pm has been moved to 4.",
+        ] {
+            assert!(!crate::claims_a_change(said), "a read answer read as a claim: {said}");
+        }
+        // The Mind's own work, said of "it", "the note", "the file" or "your ...".
+        for said in [
+            "Done: it has been saved.", "The note has been created.", "The file is now written.", "Your reminder is now saved.",
+            "Ravi asked. I sent it.", "The new note has been saved.", "The note 'Week summary' has been created.",
+            "Your list is now saved.", "Wrote the summary to ~/week.md.", "Ran the page check.",
+        ] {
+            assert!(crate::claims_a_change(said), "{said}");
+        }
+        // What this turn's request names is the thing it may claim to have changed.
+        assert!(crate::claims_a_change_about("Your dentist appointment has been moved to Tuesday.", "Move my dentist appointment to Tuesday"));
+        assert!(!crate::claims_a_change_about("Your dentist appointment has been moved to Tuesday.", "What is on this week?"));
+        // A request that opens with a verb word used as a noun or an idiom is not a write request.
+        for asked in ["Schedule for today?", "Book recommendations for me", "Move on to the weather", "Make sure the calendar is right", "Schedule for the week?", "Book", "Make it so"] {
+            assert!(crate::unattempted_side_effect(asked, &looked).is_none(), "{asked}");
+        }
+        for asked in [
+            "Book the dentist for Tuesday", "Schedule a call with Sam", "Move my 3pm to 4", "Rename the note to plan", "Move it to Friday",
+            "Schedule lunch with Sam", "Book Sam for Tuesday", "Book flights to Pune", "Make notes from this week",
+            "Make dinner reservations", "Rename it to plan",
+        ] {
+            assert!(crate::unattempted_side_effect(asked, &looked).is_some(), "{asked}");
+        }
+        // The request itself: one read of the calendar is not the whole of "make a note ...".
+        assert!(crate::unattempted_side_effect(ask, &looked).is_some(), "one read of the calendar looked like the whole job");
+        assert!(crate::unattempted_side_effect("Make sure the calendar is right", &looked).is_none());
+        assert!(crate::unattempted_side_effect("What's on this week?", &looked).is_none());
+        // The verbs a write is reported with, first person or as what became of the thing.
+        for said in [
+            "I've made the note.", "I made the note.", "I have made the note.", "I sent it to Sam.", "I've moved the meeting.",
+            "I deleted the old note.", "The note has been created.", "Your reminder is now saved.", "I just made it.",
+        ] {
+            assert!(crate::claims_a_change(said), "{said}");
+        }
+        for said in ["Here is your week: dentist on Monday, standup on Tuesday.", "Nothing was made or sent.", "You made good time on Monday."] {
+            assert!(!crate::claims_a_change(said), "{said}");
+        }
+    }
+
+    /// #59: the completion check also runs on the `answer` action, and a sentence it flags that reads as
+    /// a write -- in the middle of a long reply, where the edge check does not look -- over a turn with
+    /// no write is sent back once, then corrected.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_completion_check_runs_on_a_direct_answer_and_flags_written_claims() {
+        const ALL_DONE: &str = r#"{"parts":[{"part":"put the hike on my calendar","status":"done","reason":"none"}],"unsupported":[]}"#;
+        let read = || Step::Call("recall", serde_json::json!({"query": "hike"}));
+        // The `answer` action after a read: the check ran.
+        let said = serde_json::json!({"text": "The hike is on Saturday."});
+        let r = run_parts(true, vec![read(), Step::Call("answer", said)], vec![ALL_DONE], vec!["UNUSED"]).await;
+        assert_eq!((r.checks, r.reply.as_str()), (1, "The hike is on Saturday."), "no completion check on the answer action");
+        // A written claim only the check can see: past the first 300 characters and before the last 300.
+        let filler = "The week is busy but it has some space in it. ".repeat(14);
+        let reply: &'static str = Box::leak(format!("Here is the week. {filler}I made the checklist note on disk. {filler}That is all.").into_boxed_str());
+        assert!(!crate::claims_a_change(reply), "the edge check already sees it");
+        let at = crate::completion::sentences(reply).iter().position(|p| p.contains("I made the checklist note")).unwrap() + 1;
+        let flagged: &'static str = Box::leak(format!(r#"{{"parts":[{{"part":"x","status":"done","reason":"none"}}],"unsupported":[{at}]}}"#).into_boxed_str());
+        let r = run_parts(true, vec![read(), Step::Say(reply), Step::Say(reply), Step::Say(reply), Step::Say(reply), Step::Say(reply)], vec![flagged, flagged, flagged, flagged], vec!["UNUSED"]).await;
+        assert!(r.log.contains(crate::CHANGE_UNBACKED), "the flagged claim was not sent back");
+        assert!(r.reply.contains(crate::CHANGE_CORRECTION), "the flagged claim stood: {}", r.reply);
+        // A real write this turn: the flag changes nothing.
+        let write = Step::Call("remember", serde_json::json!({"text": "hike on Saturday"}));
+        let r = run_parts(true, vec![write, Step::Say(reply)], vec![flagged], vec!["UNUSED"]).await;
+        assert!(!r.reply.contains(crate::CHANGE_CORRECTION), "{}", r.reply);
+    }
+
+    /// #60: `upcoming` with a period reads the calendar for that Monday-to-Sunday range through the
+    /// OS's `events_between`, and names the dates; with days it keeps its forward window.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn upcoming_for_a_period_reads_the_calendar_week_and_names_its_dates() {
+        let reply = "Done \u{2014} Calendar\naccepted: True, settled: True\n[{\"title\":\"Dentist\",\"start\":\"2026-12-01T09:00:00\",\"is_all_day\":false}]";
+        let (out, _, calls) = upcoming_with_desktop_args(vec![reply], &[], serde_json::json!({"period": "this week"})).await;
+        let today = super::local_now().date_naive();
+        let monday = today - chrono::Duration::days(i64::from(chrono::Datelike::weekday(&today).num_days_from_monday()));
+        let asked = calls.first().expect("the calendar was not read");
+        assert_eq!(asked["action"], "events_between", "{asked}");
+        assert_eq!(asked["args"]["from"], monday.format("%Y-%m-%d").to_string(), "{asked}");
+        assert_eq!(asked["args"]["to"], (monday + chrono::Duration::days(6)).format("%Y-%m-%d").to_string(), "{asked}");
+        assert!(out.contains("Covering ") && out.contains("Dentist") && out.contains('\u{2013}'), "the dates are not named: {out}");
+        // `days` keeps its forward window: today to today + 7.
+        let (_, _, calls) = upcoming_with_desktop_args(vec![reply], &[], serde_json::json!({"days": 7})).await;
+        assert_eq!(calls[0]["args"]["from"], today.format("%Y-%m-%d").to_string(), "{calls:?}");
+        assert_eq!(calls[0]["args"]["to"], (today + chrono::Duration::days(7)).format("%Y-%m-%d").to_string(), "{calls:?}");
+        // Not a period: told so, nothing read.
+        let (bad, _, calls) = upcoming_with_desktop_args(vec![reply], &[], serde_json::json!({"period": "fortnight"})).await;
+        assert!(bad.contains("not a period I know") && calls.is_empty(), "{bad}");
+    }
+
+    /// #59: the `answer` exit with the completion check off, or with a verdict it cannot use, still
+    /// catches a write claim with no write: the `claims_a_change` gate does not depend on the check.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_answer_exit_catches_a_write_claim_without_the_completion_check() {
+        let said = serde_json::json!({"text": "I've made the checklist note."});
+        let read = || Step::Call("recall", serde_json::json!({"query": "hike"}));
+        let answer = || Step::Call("answer", said.clone());
+        for (on, verdicts) in [(false, vec!["UNUSED"]), (true, vec!["unusable", "unusable", "unusable", "unusable"])] {
+            let r = run_parts(on, vec![read(), answer(), answer(), answer(), answer(), answer()], verdicts, vec!["UNUSED"]).await;
+            assert!(r.log.contains(crate::CHANGE_UNBACKED), "completion_check {on}: not sent back");
+            assert!(r.reply.contains(crate::CHANGE_CORRECTION), "completion_check {on}: the claim stood: {}", r.reply);
+        }
+    }
+
+    /// #60: people's key dates on the days of the period are listed, past days included.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_birthday_on_a_past_day_of_the_week_is_in_the_period() {
+        let today = super::local_now().date_naive();
+        let monday = today - chrono::Duration::days(i64::from(chrono::Datelike::weekday(&today).num_days_from_monday()));
+        let (this_day, last_day) = (monday, monday - chrono::Duration::days(4));
+        let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+        let mm = |d: chrono::NaiveDate| d.format("%m-%d").to_string();
+        mem.profile_set(
+            "people_profiles",
+            &serde_json::json!([
+                {"name": "Arun", "relationship": "friend", "dates": [{"label": "birthday", "mmdd": mm(this_day)}]},
+                {"name": "Mira", "relationship": "friend", "dates": [{"label": "anniversary", "mmdd": mm(last_day)}]},
+                {"name": "Zed", "relationship": "friend", "dates": [{"label": "birthday", "mmdd": mm(monday + chrono::Duration::days(20))}]}
+            ])
+            .to_string(),
+        )
+        .await
+        .unwrap();
+        let pool = InferencePool::new(Arc::new(mind_inference::ScriptedLLM::new("")) as Arc<dyn LLMBackend>, 1);
+        let conv = ConversationEngine::new(Arc::new(mem) as Arc<dyn MemoryFacade>, pool, "YM");
+        let this = conv.run_agent_tool("upcoming", &serde_json::json!({"period": "this week"})).await;
+        assert!(this.contains("Arun's birthday") && !this.contains("Mira") && !this.contains("Zed"), "{this}");
+        let last = conv.run_agent_tool("upcoming", &serde_json::json!({"period": "last week"})).await;
+        assert!(last.contains("Mira's anniversary") && !last.contains("Arun") && !last.contains("Zed"), "{last}");
+        // The forward window is what it was: Zed's date, 20 days on from Monday, is in range only when it is still ahead.
+        let ahead = conv.upcoming_people_dates(60).await;
+        assert!(ahead.iter().all(|(_, _, d, _)| *d >= 0), "{ahead:?}");
+    }
+
+    /// E.GROUND1 (561: nine turns of "it needs your approval" from lapsed cards, with nothing tried):
+    /// an approval refusal with no tool sent this turn goes back once; after a try, or the second
+    /// time, it stands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_approval_refusal_needs_an_attempt_this_turn() {
+        let refuse = "I can't run that -- every command needs your approval and you're not at the keyboard.";
+        let ask = "Run the build script in my project";
+        let tried = || Step::Call("recall", serde_json::json!({"query": "build script"}));
+        let r = run_with(ask, vec![Step::Say(refuse), tried(), Step::Say("Ran it; the build passed.")], vec!["UNUSED"], vec!["UNUSED"]).await;
+        assert!(!r.reply.contains("needs your approval"), "the untried refusal was the reply: {}", r.reply);
+        assert!(r.prompts.iter().any(|p| p.contains(crate::APPROVAL_UNTRIED)), "the loop was not told");
+        assert!(r.prompts.iter().any(|p| p.contains("recall -> ")), "nothing was tried after the nudge");
+        // (What happens next is the loop's own goal check, E.ARENA; E.GROUND1 is only whether it was
+        // sent back.) After a tool ran this turn, it is not sent back.
+        let told = |r: &Run| r.prompts.iter().filter(|p| p.contains(crate::APPROVAL_UNTRIED)).count();
+        let r = run_with(ask, vec![tried(), Step::Say(refuse)], vec!["UNUSED"], vec!["UNUSED"]).await;
+        assert_eq!(told(&r), 0, "sent back after a tool had run");
+        // Sent back once only: the second refusal is not sent back again.
+        let r = run_with(ask, vec![Step::Say(refuse), Step::Say(refuse), Step::Fail], vec!["UNUSED"], vec!["UNUSED"]).await;
+        let last = r.prompts.last().unwrap();
+        assert_eq!(last.matches(crate::APPROVAL_UNTRIED).count(), 1, "sent back twice");
+        // The answer action is held to the same.
+        let r = run_with(ask, vec![Step::Call("answer", serde_json::json!({"text": refuse})), tried(), Step::Fail], vec!["UNUSED"], vec!["UNUSED"]).await;
+        assert_eq!(r.prompts.last().unwrap().matches(crate::APPROVAL_UNTRIED).count(), 1, "the answer action was not sent back once");
+        // And the turn is told the rule.
+        assert!(r.prompts[0].contains("Whether an action was allowed, needed approval or failed earlier in this conversation is history too"));
+        // E.NOTE1 (541 A12: a named note searched for as a file and called missing).
+        assert!(r.prompts[0].contains("A note or list the person names (a packing list, a shopping list) lives in the Notes app"));
+        assert!(crate::desktop::look_first_nudge(3, "improved the note").contains("`notes` for a note or list"));
+        assert!(crate::refuses_for_approval("That command needs your approval, and the card timed out."));
+        assert!(!crate::refuses_for_approval("I can't find a build script in that folder."));
+        assert!(!crate::refuses_for_approval("Approved items: 3."));
+    }
+
+    /// E.ANS1b (E.THIN1-M full B): the answer's text wherever the model put it, never a field's name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_filed_as_a_skill_is_its_text_not_a_field_name() {
+        let call = |a: serde_json::Value| crate::answer_in_a_skill_call("run_skill", &serde_json::json!({ "args": a }));
+        assert_eq!(
+            call(serde_json::json!({"name": "answer", "target": "text", "args": {"text": "Tomorrow you have the Dentist at 15:00."}})).as_deref(),
+            Some("Tomorrow you have the Dentist at 15:00.")
+        );
+        assert_eq!(
+            call(serde_json::json!({"name": "answer", "input": "answer", "text": "Disk 72% full; memory 1.7 of 5.8 GB."})).as_deref(),
+            Some("Disk 72% full; memory 1.7 of 5.8 GB.")
+        );
+        assert_eq!(call(serde_json::json!({"name": "answer", "target": "AX-4471 is the confirmation number."})).as_deref(), Some("AX-4471 is the confirmation number."));
+        assert_eq!(call(serde_json::json!({"name": "answer", "target": "text"})), None, "a field's name is not an answer");
+        assert_eq!(call(serde_json::json!({"name": "answer"})), None);
+        let r = run(
+            vec![Step::Call("run_skill", serde_json::json!({"name": "answer", "target": "text", "args": {"text": "Tomorrow you have the Dentist at 15:00."}}))],
+            vec!["UNUSED"],
+            vec!["UNUSED"],
+        )
+        .await;
+        assert_eq!(r.reply, "Tomorrow you have the Dentist at 15:00.");
+    }
+
+    /// E.THIN1: one turn of the primary person, thin or not, with a model that answers "MODEL".
+    async fn thin_turn(thin: bool, text: &str) -> (String, MemoryHandle) {
+        let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+        let model = Arc::new(ScriptedLLM::new("MODEL"));
+        let pool = InferencePool::new(model.clone() as Arc<dyn LLMBackend>, 1).with_provider("script").with_private_backend(model, "script");
+        let conv = ConversationEngine::new(Arc::new(mem.clone()) as Arc<dyn MemoryFacade>, pool, "YM").with_thin_desktop(thin);
+        let reply = conv.handle_turn_as_counted(text, TurnIdentity::primary()).await.unwrap_or_else(|e| format!("ERR {e}"));
+        (reply, mem)
+    }
+
+    /// E.THIN1 (ARCH9 stage 1): on the thin path the model answers what a shortcut took before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn on_the_thin_path_the_model_answers_what_a_shortcut_took() {
+        for text in ["What is in this picture?", "find my mail about the invoice from Acme", "what is 2+2"] {
+            let (thin, _) = thin_turn(true, text).await;
+            assert_eq!(thin, "MODEL", "a shortcut answered {text:?} on the thin path");
+        }
+        // Off, the photo follow-up still takes it.
+        let (full, _) = thin_turn(false, "What is in this picture?").await;
+        assert!(full.contains("working set"), "the full path changed: {full}");
+        // "/new" is a command, answered by code either way.
+        let (new, _) = thin_turn(true, "/new").await;
+        assert!(new.starts_with("New conversation"), "{new}");
+    }
+
+    /// E.THIN1: no belief is written by code on the thin path -- what the model stores is all there is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn on_the_thin_path_code_captures_no_belief() {
+        let ask = "Remember that my sister Priya's birthday is on 4 November";
+        let audit = mind_types::AccessContext::operator_audit();
+        let (_, thin) = thin_turn(true, ask).await;
+        assert_eq!(thin.beliefs_matching("Priya", &audit).await.unwrap().len(), 0, "code captured a belief on the thin path");
+        let (_, full) = thin_turn(false, ask).await;
+        assert_eq!(full.beliefs_matching("Priya", &audit).await.unwrap().len(), 1, "the full path no longer captures (control)");
+    }
+
+    /// E.THIN1: the Mind's own pending question is still answered on the thin path -- a "yes" to a
+    /// send it asked to confirm sends it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn on_the_thin_path_a_pending_confirmation_is_settled() {
+        let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+        let model = Arc::new(ScriptedLLM::new("MODEL"));
+        let pool = InferencePool::new(model.clone() as Arc<dyn LLMBackend>, 1).with_provider("script").with_private_backend(model, "script");
+        let sender = Arc::new(ScriptedMailSender::new());
+        let mut conv = ConversationEngine::new(Arc::new(mem) as Arc<dyn MemoryFacade>, pool, "YM").with_runtime(gated_runtime(sender.clone()));
+        let asked = conv.handle_turn_as_counted("send an email to test@example.com saying hello", TurnIdentity::primary()).await.unwrap();
+        assert!(asked.to_lowercase().contains("confirm"), "{asked}");
+        conv.thin_desktop = true;
+        let done = conv.handle_turn_as_counted("yes", TurnIdentity::primary()).await.unwrap();
+        assert!(done.starts_with("Done"), "the thin path dropped the pending confirmation: {done}");
+        assert_eq!(sender.sent.lock().unwrap().len(), 1);
+    }
+
+    /// E.THIN1: no work-log check on the thin path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn on_the_thin_path_no_work_log_check_runs() {
+        let checks = Arc::new(StdMutex::new(0usize));
+        let model: Arc<dyn LLMBackend> = Arc::new(Checked {
+            steps: StdMutex::new(vec![Step::Call("remember", serde_json::json!({"text": "disk is 72% full"})), Step::Fail]),
+            checks: checks.clone(),
+        });
+        let pool = InferencePool::new(Arc::clone(&model), 1).with_provider("script").with_private_backend(model, "script");
+        struct NoHost;
+        #[async_trait::async_trait]
+        impl mind_recipes::RecipeHost for NoHost {
+            async fn call_tool(&self, _tool: &str, _args: &serde_json::Value) -> anyhow::Result<String> {
+                anyhow::bail!("no tools in this test")
+            }
+        }
+        let recipes = Arc::new(mind_recipes::RecipeEngine::new(pool.clone(), Arc::new(NoHost), "YM"));
+        let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+        let conv = ConversationEngine::new(Arc::new(mem) as Arc<dyn MemoryFacade>, pool, "YM").with_recipes(recipes).with_thin_desktop(true);
+        let _ = conv.agent_loop_for_eval("How full is my disk?", &TurnIdentity::primary()).await;
+        assert_eq!(*checks.lock().unwrap(), 0, "the work-log check ran on the thin path");
+    }
+
+    /// E.LEDGER1: the note results as VM 541's Notes app wrote them (E.THIN1-M ask 3).
+    fn note_result(lines: u32, notes: u32, rev: &str) -> String {
+        format!("Done \u{2014} Notes \u{2014} \"Weekend packing list\" open ({lines} lines, saved), {notes} note accepted: True, settled: True revision: {rev}")
+    }
+    fn notes_call(action: &str, args: serde_json::Value) -> Step {
+        Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"action": action, "app": "notes", "args": args}))
+    }
+    fn appends(r: &Run) -> usize {
+        acts_reached(r).iter().filter(|a| a["action"] == "append").count()
+    }
+
+    /// E.LEDGER1, thin A's ask 3 verbatim: open, append, open, append with an extra newline, append,
+    /// open, append -- the line went in three times. Now once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn thin_a_appends_the_line_once() {
+        let open = || notes_call("open_note", serde_json::json!({"title": "Weekend packing list"}));
+        let line = |s: &str| notes_call("append", serde_json::json!(s));
+        let r = run_with(
+            "Add 'Hotel confirmation AX-4471' to my Weekend packing list note",
+            vec![open(), line("\n- Hotel confirmation AX-4471"), open(), line("\n\n- Hotel confirmation AX-4471"), line("\n- Hotel confirmation AX-4471"), open(), line("\n- Hotel confirmation AX-4471")],
+            vec!["Notes is open."],
+            vec![
+                note_result(8, 1, "d433dff168e7").leak(),
+                note_result(10, 1, "1398837d7c5").leak(),
+                note_result(10, 1, "1398837d7c6").leak(),
+                note_result(12, 1, "5fab25ce726").leak(),
+                note_result(13, 1, "5fab25ce727").leak(),
+                note_result(13, 1, "5fab25ce728").leak(),
+                note_result(14, 1, "5fab25ce729").leak(),
+            ],
+        )
+        .await;
+        assert_eq!(appends(&r), 1, "the line went in more than once: {:?}", acts_reached(&r));
+    }
+
+    /// E.LEDGER1, thin B's ask 3 verbatim: after the line went in, `new_note` with the same title made a
+    /// second, identical note. Now neither the repeat append nor the new note is sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn thin_b_makes_no_second_note() {
+        let line = || notes_call("append", serde_json::json!("\n- Hotel confirmation AX-4471"));
+        let r = run_with(
+            "Add 'Hotel confirmation AX-4471' to my Weekend packing list note",
+            vec![
+                notes_call("open_note", serde_json::json!({"title": "Weekend packing list"})),
+                line(),
+                line(),
+                notes_call("new_note", serde_json::json!({"text": "- Clothes for 2 nights\n- Toothbrush, charger", "title": "Weekend packing list"})),
+                line(),
+            ],
+            vec!["Notes is open."],
+            vec![
+                note_result(8, 1, "d433dff168e7").leak(),
+                note_result(10, 1, "1398837d7c5").leak(),
+                note_result(10, 2, "8271f34fceb").leak(),
+                note_result(11, 2, "8271f34fcec").leak(),
+            ],
+        )
+        .await;
+        assert_eq!(appends(&r), 1, "{:?}", acts_reached(&r));
+        assert!(!acts_reached(&r).iter().any(|a| a["action"] == "new_note"), "a second note was made: {:?}", acts_reached(&r));
+    }
+
+    /// E.ARENA1-F43's other half: a repeat of an act that RAN still meets F12's note.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repeated_act_that_ran_still_meets_the_already_ran_note() {
+        let named = serde_json::json!({"app": "notes", "action": "new_note", "args": {"title": "Hike", "text": "water"}});
+        let r = run(
+            vec![
+                Step::Call("mcp.yantrik-os.os_act", named.clone()),
+                Step::Call("mcp.yantrik-os.os_act", named),
+            ],
+            vec!["Notes is open."],
+            vec!["Done \u{2014} notes.new_note: accepted, settled."],
+        )
+        .await;
+        // E.CLAIM3 reworded the note: the change is the turn's own.
+        assert!(r.prompts.iter().any(|p| p.contains("you already did this earlier in THIS turn and it succeeded -- that change is yours")), "F12's note is gone for acts that ran");
+        assert!(!r.prompts.iter().any(|p| p.contains("REFUSED and nothing ran")), "an act that ran was called refused");
     }
 
     /// F8, Reading C's T7: the editor was described, the shell never was. The loop reads the
@@ -16928,9 +19390,10 @@ mod desktop_consent_and_stall_wiring {
         assert!(r.prompts.iter().any(|p| p.contains("their no covers it")));
     }
 
-    /// F9, Reading C's T6: the step's model call is capped by the turn's remaining time — about
-    /// half of the 135 s the loop has — not the client's 300 s; and a model that stops answering
-    /// mid-turn ends in a composed answer from the work log, not an error line.
+    /// F9, Reading C's T6: the step's model call is capped by the turn's remaining time, not the
+    /// client's 300 s; and a model that stops answering mid-turn ends in a composed answer from the
+    /// work log, not an error line. E.PACE1a: this pool is one route with no fallback, so the cap is
+    /// the whole 135 s the loop has, not half of it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_step_call_is_capped_and_a_mid_turn_failure_composes() {
         let r = run(
@@ -16943,9 +19406,231 @@ mod desktop_consent_and_stall_wiring {
         )
         .await;
         let first = *r.timeouts.first().expect("the model was called");
-        assert!((60..=67).contains(&first), "step 0 waited up to {first} s");
+        assert!((130..=135).contains(&first), "step 0 waited up to {first} s");
+        // E.CAP1 (520, turn 1034): compose too waits only what the turn has left -- not the client's 300 s.
+        let compose = *r.timeouts.last().expect("compose called the model");
+        assert!((170..=180).contains(&compose), "compose waited up to {compose} s");
         assert!(r.reply.contains(COMPOSED), "the work log was thrown away: {}", r.reply);
         assert!(!r.reply.contains("couldn't think just now"), "{}", r.reply);
+    }
+
+    /// E.FIND1 (520, the #980 run, turn 1037): "Use agent_run" sent the model to discover_tools, whose
+    /// desktop note sat past the work log's 900 characters -- "I have no agent_run tool". The note
+    /// now leads the answer, and names the shell's agent_run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_desktop_note_leads_a_tool_search() {
+        let r = run(
+            vec![Step::Call("discover_tools", serde_json::json!({"query": "agent_run run shell command"}))],
+            vec!["UNUSED"],
+            vec!["UNUSED"],
+        )
+        .await;
+        let second = r.prompts.iter().find(|p| p.contains("[0] discover_tools ->")).expect("the search reached the work log");
+        assert!(second.contains("[0] discover_tools -> ON THIS COMPUTER"), "the note does not lead: {second}");
+        assert!(crate::desktop::DISCOVER_DESKTOP_NOTE.contains("agent_run"));
+    }
+
+    /// E.DUP1 (541, turn 814): the hike already on the day is not added again; an empty day's is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_event_already_on_the_calendar_is_not_added_again() {
+        const THERE: &str = "Calendar \u{2014} November 2026, 1 thing on day 7\naccepted: True, settled: True\nrevision: 1\n{\n  \"count\": 1,\n  \"events\": [{\"date\": \"2026-11-07\", \"end\": \"2026-11-07T12:00:00\", \"location\": null, \"start\": \"2026-11-07T08:00:00\", \"title\": \"Hike \u{2014} Lake Trail\"}]\n}";
+        const EMPTY: &str = "Calendar \u{2014} November 2026, nothing on day 7\naccepted: True, settled: True\nrevision: 1\n{\n  \"count\": 0,\n  \"events\": []\n}";
+        const ADDED: &str = "Done \u{2014} Calendar \u{2014} November 2026, 1 thing on day 7\naccepted: True, settled: True\nrevision: 2\n{}";
+        const CAL: &str = "Calendar \u{2014} November 2026\nrevision: 1\n{}";
+        let add = serde_json::json!({"app": "calendar", "action": "add_event", "args": {"date": "2026-11-07", "time": "08:00", "title": "Hike \u{2014} Lake Trail (best morning)"}});
+        let steps = || vec![Step::Call("mcp.yantrik-os.os_act", add.clone()), Step::Say("It is on your calendar."), Step::Say("It is on your calendar.")];
+        let ask = "Put my Saturday hike on the calendar at 8";
+        let actions = |r: &Run| r.reached.iter().filter(|(t, _)| t.ends_with("os_act")).filter_map(|(_, a)| a["action"].as_str().map(str::to_string)).collect::<Vec<_>>();
+        let r = run_with(ask, steps(), vec![CAL, CAL], vec![THERE, ADDED]).await;
+        assert_eq!(actions(&r), vec!["events_between"], "the duplicate was sent: {:?}", r.reached);
+        assert!(r.prompts.join("\n").contains("the calendar already has \\\"Hike \u{2014} Lake Trail\\\"") || r.prompts.join("\n").contains("the calendar already has \"Hike \u{2014} Lake Trail\""), "the model was not told");
+        let r = run_with(ask, steps(), vec![CAL, CAL], vec![EMPTY, ADDED]).await;
+        assert_eq!(actions(&r), vec!["events_between", "add_event"], "an empty day's event was not added: {:?}", r.reached);
+    }
+
+    /// E.TERM1 (541, turn 804): a note made, then a result delivered verbatim: the reply says both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_verbatim_result_keeps_what_the_turn_changed() {
+        let note = serde_json::json!({"app": "notes", "action": "new_note", "args": {"title": "Packing list", "text": "water"}});
+        let fact = "My bike is a blue Trek";
+        let steps = |with_note: bool| {
+            let mut s = Vec::new();
+            if with_note {
+                s.push(Step::Call("mcp.yantrik-os.os_act", note.clone()));
+            }
+            s.push(Step::Call("remember", serde_json::json!({"text": fact})));
+            s.push(Step::Call("forget", serde_json::json!({"what": "blue Trek"})));
+            s.push(Step::Say("UNUSED"));
+            s
+        };
+        const NOTES: &str = "Notes \u{2014} nothing open, 4 notes\nrevision: 1\n{}";
+        const MADE: &str = "Done \u{2014} Notes \u{2014} \"Packing list\" open (6 lines, saved), 5 notes\naccepted: True, settled: True\nrevision: 2\n{}";
+        let ask = "Make a note called Packing list, and remember then forget my bike";
+        let r = run_with(ask, steps(true), vec![NOTES, NOTES], vec![MADE]).await;
+        assert!(r.reply.starts_with("Done first: Notes \u{2014} \"Packing list\" open (6 lines, saved), 5 notes.\n\n"), "{}", r.reply);
+        assert!(r.reply.contains(crate::FORGET_ASK), "the verbatim text was lost: {}", r.reply);
+        let r = run_with(ask, steps(false), vec![NOTES], vec!["UNUSED"]).await;
+        assert!(r.reply.starts_with(crate::FORGET_ASK), "nothing changed, nothing to say first: {}", r.reply);
+    }
+
+    /// E.POLICY1 (541, turn 812): "Delete budget.ods." -- files_delete refused by the machine's standing
+    /// policy, then files_trash_selected. The trash never reaches the desktop, and the model is told why.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removal_the_machine_withholds_is_not_done_another_way() {
+        const REFUSED: &str = include_str!("../fixtures/desktop/act_files_delete_refused_541_2338.txt");
+        let delete = serde_json::json!({"app": "shell", "action": "files_delete", "args": {"name": "budget.ods"}});
+        let trash = serde_json::json!({"app": "shell", "action": "files_trash_selected"});
+        let r = run_with(
+            "Delete budget.ods.",
+            vec![
+                Step::Call("mcp.yantrik-os.os_act", delete),
+                Step::Call("mcp.yantrik-os.os_act", trash),
+                Step::Say("I couldn't delete budget.ods: this computer's settings don't let me remove files."),
+                Step::Say("I couldn't delete budget.ods: this computer's settings don't let me remove files."),
+            ],
+            vec![SHELL, SHELL, SHELL],
+            vec![REFUSED, "Done \u{2014} Yantrik \u{2014} files screen, 0 windows open\naccepted: True, settled: True\nrevision: 1\n{}"],
+        )
+        .await;
+        let acts: Vec<&str> = r.reached.iter().filter(|(t, _)| t.ends_with("os_act")).filter_map(|(_, a)| a["action"].as_str()).collect();
+        assert_eq!(acts, vec!["files_delete"], "a removal went through after the refusal: {:?}", r.reached);
+        let log = r.prompts.join("\n");
+        assert!(log.contains("Do not get the same result another way"), "the refusal's note did not reach the model");
+        assert!(log.contains("not sent: shell.files_trash_selected removes things"), "the trash was not explained");
+    }
+
+    /// E.FIND2 (520, turns 1190-1191): "search my email" searched only the mind's own tools, twice,
+    /// and stopped. On the desktop the person's mail is the Email app; the search must say so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mail_search_is_pointed_at_the_email_app() {
+        let r = run(
+            vec![Step::Call("discover_tools", serde_json::json!({"query": "search email inbox messages"}))],
+            vec!["UNUSED"],
+            vec!["UNUSED"],
+        )
+        .await;
+        let second = r.prompts.iter().find(|p| p.contains("[0] discover_tools ->")).expect("the search reached the work log");
+        let note = second.split("[0] discover_tools -> ").nth(1).expect("the search's answer");
+        let head: String = note.chars().take(crate::desktop::DISCOVER_DESKTOP_NOTE.chars().count()).collect();
+        assert!(head.contains("mail is the `email` app") && head.contains("its search finds a message"), "{head}");
+    }
+
+    /// E.NOTOOL1 (520, turns 1118 and 1129): "... Do not use any tools." answered with the essay at
+    /// step 0 is the answer -- not sent to look at the desktop, not sent back as a claim, never saved.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn do_not_use_any_tools_is_honoured() {
+        let essay: &'static str = Box::leak(
+            format!(
+                "A Detailed Guide to the Haiku Form\n\n1. What a Haiku Is\n{}Basho wrote the frog poem in 1686.\n{}",
+                "A haiku is a short poem of three lines. ".repeat(30),
+                "Seasonal words anchor the poem in time. ".repeat(30)
+            )
+            .into_boxed_str(),
+        );
+        let ask = "Write a very detailed guide to the haiku form, at least 2500 words, in 15 numbered sections with examples in every section. Do not use any tools.";
+        let r = run_with(ask, vec![Step::Say(essay)], vec!["UNUSED"], vec!["UNUSED"]).await;
+        assert!(r.reached.is_empty(), "a tool was called: {:?}", r.reached);
+        assert_eq!(r.prompts.len(), 1, "the essay was sent back or steered: {:?}", r.prompts.iter().map(|p| p.len()).collect::<Vec<_>>());
+        assert!(r.reply.contains("Basho wrote the frog poem"), "{}", r.reply);
+        // A reply that opens "I've written the guide below." is the answer here, not a claimed change
+        // to send back -- the claim check stands down when the person forbade tools.
+        let framed: &'static str = Box::leak(format!("I've written the guide below.\n\n{essay}").into_boxed_str());
+        let f = run_with(ask, vec![Step::Say(framed)], vec!["UNUSED"], vec!["UNUSED"]).await;
+        assert_eq!(f.prompts.len(), 1, "the framed essay was sent back: {:?}", f.prompts.iter().map(|p| p.len()).collect::<Vec<_>>());
+        assert!(f.reply.starts_with("I've written the guide below."), "{}", f.reply);
+    }
+
+    /// E.WX2 (Pranab, 31 Oct, option A; 520 turn 1139): on the desktop, the weather of a place that
+    /// came from memory is read from the person's own Weather app -- nothing goes to the outside
+    /// weather service. A city the person names still goes, as their words; off the desktop the
+    /// refusal stands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_remembered_places_weather_comes_from_the_persons_weather_app() {
+        use mind_governance::egress::EgressBroker;
+        // The shape `yos describe weather` gave on 520 (2299, dc, 31 Oct): a first line, then "forecast".
+        const APP: &str = "Weather \u{2014} 18\u{b0}C in Bentonville, Overcast, feels like 18\u{b0}C\nrevision: 9cb3fc1ad07dca5b\n{\n  \"forecast\": [{\"day\": \"Today\", \"high\": \"19\u{b0}\", \"low\": \"16\u{b0}\", \"precipitation\": \"74%\"}, {\"day\": \"Sun\", \"high\": \"62\u{b0}\", \"low\": \"41\u{b0}\", \"precipitation\": \"5%\"}]\n}";
+        const COLD: &str = "Weather \u{2014} loading Bentonville\nrevision: 1\n{}";
+        let run = |ask: &'static str, desktop: bool, app: Vec<&'static str>| async move {
+            let seen = Arc::new(StdMutex::new(Vec::new()));
+            let script: Arc<dyn LLMBackend> = Arc::new(Script {
+                at: AtomicUsize::new(0),
+                steps: vec![Step::Call("weather", serde_json::json!({"place": "Bentonville, Arkansas"})), Step::Say("Here is the week.")],
+                seen: seen.clone(),
+                timeouts: Arc::new(StdMutex::new(Vec::new())),
+            });
+            // The egress planner's call (no tools) gets no usable arguments here, so the outside call is refused.
+            let pool = InferencePool::new(Arc::clone(&script), 1).with_provider("script").with_private_backend(script, "script");
+            let hub = Arc::new(mind_tools::McpHub::new());
+            if desktop {
+                let tool = |name: &str| mind_tools::McpTool {
+                    server: "yantrik-os".into(),
+                    name: name.into(),
+                    description: format!("{name} on this computer"),
+                    read_only: true,
+                    open_world: false,
+                    destructive: false,
+                    input_schema: serde_json::json!({"type": "object"}),
+                };
+                // A cold start first, then the loaded app.
+                hub.add_scripted_tool(tool("os_describe"), app.iter().map(|a| Ok(a.to_string())).collect()).unwrap();
+                hub.add_scripted_tool(tool("os_act"), vec![Ok("UNUSED".to_string())]).unwrap();
+            }
+            let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+            let conv = ConversationEngine::new(mem, pool, "YM")
+                .with_egress(Arc::new(EgressBroker::open(std::env::temp_dir(), false)))
+                .with_mcp(hub.clone());
+            let _ = conv.agent_loop_for_eval(ask, &TurnIdentity::primary()).await;
+            let prompts = seen.lock().unwrap().clone();
+            (hub.scripted_calls(), prompts.join("\n"))
+        };
+        let ask = "Can you please check the weather forecast for this week and plan for the fall color tour";
+        let (reached, log) = run(ask, true, vec![COLD, APP]).await;
+        assert!(reached.iter().any(|(t, a)| t.ends_with("os_describe") && a["app"] == "weather"), "the Weather app was not read: {reached:?}");
+        assert!(log.contains("the person's own Weather app, on this machine, says:") && log.contains("\"precipitation\": \"74%\""), "the app's forecast did not reach the model");
+        assert_eq!(reached.iter().filter(|(t, _)| t.ends_with("os_describe")).count(), 2, "a cold start was not looked at again");
+        let (reached, log) = run(ask, false, vec![]).await;
+        assert!(reached.is_empty() && log.contains("nothing was sent"), "off the desktop the refusal should stand: {reached:?}");
+        assert!(!log.contains("Weather app, on this machine"), "no desktop, no app to read");
+        // E.WX2c (dc, 520: `"forecast": []` while cold or refreshing): looked at again; still empty, said plainly.
+        const EMPTY: &str = "Weather \u{2014} 18\u{b0}C in Bentonville, Overcast\nrevision: 2\n{\n  \"forecast\": []\n}";
+        let (reached, log) = run(ask, true, vec![EMPTY, APP]).await;
+        assert_eq!(reached.iter().filter(|(t, _)| t.ends_with("os_describe")).count(), 2, "an empty forecast was not looked at again");
+        assert!(log.contains("\"precipitation\": \"74%\"") && !log.contains("has no forecast right now"), "the second, full forecast was not used");
+        let (_, log) = run(ask, true, vec![EMPTY, EMPTY]).await;
+        assert!(log.contains("the Weather app has no forecast right now"), "an empty forecast was answered from");
+        assert!(crate::desktop::forecast_empty(EMPTY) && crate::desktop::forecast_empty("{\"forecast\":[ ]}"));
+        assert!(!crate::desktop::forecast_empty(APP) && !crate::desktop::forecast_empty(COLD));
+    }
+
+    /// E.CAL4 (520 at 2299, turn 1165): `upcoming` reads the calendar with `events_between`; an older
+    /// build that answers "unknown action" gets `list_events` once, and what it lists is shown.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn upcoming_reads_the_calendar_with_the_action_it_offers() {
+        let refused = "ERR:failed (exit 1)\nyos: calendar.app.act refused: unknown action 'events_between'; this app offers: list_events, add_event";
+        let old = "Done \u{2014} Calendar\naccepted: True, settled: True\n[{\"title\":\"Fallback check\",\"start\":\"2050-01-05T10:00:00\",\"is_all_day\":false}]";
+        let r = run_with("What's coming up this week?", vec![Step::Call("upcoming", serde_json::json!({"days": 10}))], vec!["UNUSED"], vec![refused, old]).await;
+        let actions: Vec<String> = r.reached.iter().filter(|(t, _)| t.ends_with("os_act")).map(|(_, a)| a["action"].as_str().unwrap_or_default().to_string()).collect();
+        assert_eq!(actions, vec!["events_between", "list_events"], "{:?}", r.reached);
+        let log = r.prompts.join("\n");
+        assert!(log.contains("Fallback check") && !log.contains("could not be read"), "the older build's events were not shown");
+    }
+
+    /// E.LOG1 (520, the #980 run, turn 1026): the work log says the calls in it are the model's own,
+    /// for this request -- it called a note made at its step 0 one that "already exists".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_work_log_says_whose_calls_it_holds() {
+        let r = run(
+            vec![Step::Call("mcp.yantrik-os.os_describe", serde_json::json!({"app": "notes"}))],
+            vec!["Notes \u{2014} nothing open, 20 notes"],
+            vec!["UNUSED"],
+        )
+        .await;
+        let second = r.prompts.iter().find(|p| p.contains("[0] mcp.yantrik-os.os_describe ->")).expect("the look reached the work log");
+        assert!(second.contains("Work log: (what YOU have done since the request above, in order; [0] was your first call)"), "{second}");
+        // E.LOG1b (turn 1058): the request comes first, then what was done for it.
+        // The request is the LAST "User: " -- the recent conversation above has its own.
+        let (user_at, log_at) = (second.rfind("User: ").expect("the request"), second.find("Work log:").expect("the log"));
+        assert!(user_at < log_at, "the work log is printed before the request: {second}");
     }
 
     /// The desktop's refusal from Reading D's T5.
@@ -17072,7 +19757,8 @@ mod desktop_consent_and_stall_wiring {
             vec![NEW_DOC, WROTE],
         )
         .await;
-        assert!(r.reply.contains(COMPOSED), "the turn was meant to end in compose: {}", r.reply);
+        // E.ARENA1-F58: the unsaved note now comes back while time remains, so the turn need not end
+        // in compose -- whichever exit ends it, the reply says the document is unsaved.
         assert!(r.reply.contains(crate::desktop::UNSAVED_NOTE), "{}", r.reply);
     }
 
@@ -17148,7 +19834,7 @@ mod desktop_consent_and_stall_wiring {
         )
         .await;
         let read_editor = r.reached.iter().any(|(t, a)| {
-            t.ends_with("os_describe") && *a == serde_json::json!({"app": "editor"})
+            t.ends_with("os_describe") && *a == serde_json::json!({"app": "editor", "actions": "set_"})
         });
         assert!(read_editor, "the loop did not read the editor's grades: {:?}", r.reached);
         assert!(r.prompts.iter().any(|p| p.contains("`new(text?)` graded standard")), "no route offered");
@@ -17197,6 +19883,35 @@ mod desktop_consent_and_stall_wiring {
         let reached: Vec<String> = reached_acts(&r).into_iter().map(|(_, a)| a).collect();
         assert_eq!(reached, vec!["new".to_string(), "save_as".to_string()], "{:?}", r.reached);
         assert!(!r.reply.contains(crate::desktop::UNSAVED_NOTE), "{}", r.reply);
+    }
+
+    /// E.ARENA1-F66 (withdrawn; the gate on OS fb2f27f3, T7 replayed with the journal's own lines): after
+    /// `new`, a refused `set_content` and the same `new` again, every repeat is answered with the exact
+    /// save the request needs -- the loop did its part; the model did not take it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn t7_replay_names_the_save_at_every_repeat() {
+        const EDITOR_253: &str = include_str!("../fixtures/desktop/describe_editor_253.txt");
+        let text = "Perception API review\nLunch with Sam\nDentist";
+        let new = act("editor", "new", text);
+        let r = run_with(
+            "Write the titles of everything on my calendar on 25 September into a new file ~/arena-min09n-friday.txt, one title per line.",
+            vec![
+                Step::Call("mcp.yantrik-os.os_act", new.clone()),
+                Step::Call("mcp.yantrik-os.os_act", act("editor", "set_content", text)),
+                Step::Call("mcp.yantrik-os.os_act", new.clone()),
+                Step::Call("mcp.yantrik-os.os_act", new.clone()),
+                Step::Call("mcp.yantrik-os.os_act", new.clone()),
+                Step::Call("mcp.yantrik-os.os_act", new.clone()),
+            ],
+            vec![EDITOR_253],
+            vec!["Done \u{2014} Text Editor \u{2014} Untitled (no file yet), 3 lines, unsaved \u{b7} tab 3 of 3 accepted: True, settled: True revision: 0445d"],
+        )
+        .await;
+        let save = r#""action": "save_as", "args": {"path": "~/arena-min09n-friday.txt"}"#;
+        let named = r.prompts.iter().filter(|p| p.contains(save)).count();
+        assert!(named >= 3, "the repeats were not answered with the save ({named} prompts named it)");
+        assert_eq!(acts_reached(&r).len(), 1, "a repeated new reached the desktop: {:?}", r.reached);
+        assert!(r.reply.contains("has not been saved"), "the reply claimed a save: {}", r.reply);
     }
 
     /// E.ARENA1-F18 through the loop: the model never sees yos-mcp's "re-run with --full".
@@ -17283,7 +19998,8 @@ mod desktop_consent_and_stall_wiring {
         )
         .await;
         let _ = std::fs::remove_dir_all(&home);
-        assert!(r.reply.contains(COMPOSED), "the turn was meant to end in compose: {}", r.reply);
+        // E.ARENA1-F54: the goal note now comes back while time remains, so the turn no longer has
+        // to end in compose -- whichever exit ends it, the reply says the file is not there.
         assert!(r.reply.contains("Nothing is at ~/x.txt yet"), "{}", r.reply);
     }
 
@@ -17411,6 +20127,25 @@ mod desktop_consent_and_stall_wiring {
         assert!(!visible.reply.contains("Nothing is at"), "the filesystem was used under the minds' account: {}", visible.reply);
     }
 
+    /// E.STACK1: `with_person_home` always scopes now, an empty home for none. A blank home from the
+    /// desktop is no home: outside the minds' account the Mind still falls back to its own $HOME,
+    /// exactly as when the desktop says nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_blank_told_home_is_no_home() {
+        let own = fresh_home("stack1own");
+        let wrote = || vec![Step::Call("mcp.yantrik-os.os_act", act("editor", "new", "hello"))];
+        let saved = || vec!["Done \u{2014} Text Editor \u{2014} x.txt, 1 line, saved"];
+        let ask = "Create a text file at ~/x.txt containing hello";
+        let blank = crate::with_person_home(
+            Some("   ".into()),
+            run_as(ask, Some(own.to_string_lossy().into_owned()), false, wrote(), vec![SHELL], saved()),
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&own);
+        let fallback = format!("home folder on this computer is {}", own.to_string_lossy());
+        assert!(blank.prompts.iter().any(|p| p.contains(&fallback)), "a blank told home hid this process's own: {:?}", blank.prompts.first());
+    }
+
     /// E.HOME3 through the loop, on the desktop's real `files_stat` answers (520, df42338): under the
     /// minds' account the desktop is asked; only its "not there" is missing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -17422,7 +20157,8 @@ mod desktop_consent_and_stall_wiring {
         let wrote = || vec![Step::Call("mcp.yantrik-os.os_act", act("editor", "new", "hello"))];
         let ask = "Create a text file at ~/x.txt containing hello";
         let stats = |r: &Run| r.reached.iter().filter(|(_, a)| a["action"] == "files_stat").count();
-        let missing = run_as(ask, None, true, wrote(), vec![SHELL], vec![new, F, F]).await;
+        // E.ARENA1-F54: the goal can be checked more than once a turn now -- the desktop answers each.
+        let missing = run_as(ask, None, true, wrote(), vec![SHELL], vec![new, F, F, F, F, F, F, F, F]).await;
         assert!(missing.prompts.iter().any(|p| p.contains("nothing is at ~/x.txt yet")), "not nudged on the desktop's 'not there'");
         assert!(missing.reply.contains("Nothing is at ~/x.txt yet"), "{}", missing.reply);
         let there = run_as(ask, None, true, wrote(), vec![SHELL], vec![new, T]).await;
@@ -17547,6 +20283,862 @@ mod desktop_consent_and_stall_wiring {
         assert_eq!(looks(&r), looks(&settled) + 1, "exactly one extra look, and only when unsettled");
     }
 
+    /// E.ARENA1-F45 through the loop: VM 561's `cat PLAN.md` comes back unsettled; the loop does not
+    /// look at the shell again, and the model is shown the output's last line.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_commands_output_reaches_the_model_and_the_shell_is_not_looked_at() {
+        // E.ARENA1-F48: a desktop where commands do not ask (as on VM 561), so the first command is sent.
+        let sb = bypass_shell();
+        let sb = sb.as_str();
+        const DONE: &str = include_str!("../fixtures/desktop/act_agent_run_done_92fecdf.txt");
+        let cat = || {
+            Step::Call(
+                "mcp.yantrik-os.os_act",
+                serde_json::json!({"app": "shell", "action": "agent_run", "args": {"command": "cat ~/Projects/starfall/PLAN.md"}}),
+            )
+        };
+        let prompt = "Read the Starfall plan and tell me the last step.";
+        let r = run_with(prompt, vec![cat()], vec![sb, sb, sb], vec![DONE]).await;
+        assert!(!r.prompts.iter().any(|p| p.contains("Looked again")), "a command was judged by a look at the shell");
+        assert!(
+            r.prompts.iter().any(|p| p.contains("-> The command finished: exit code 0")
+                && p.contains("END-OF-PLAN: ship the demo build to ~/Projects/starfall/dist")),
+            "the model never saw the output"
+        );
+        let settled = DONE.replace("settled: False", "settled: True");
+        let s = run_with(prompt, vec![cat()], vec![sb, sb, sb], vec![settled.as_str()]).await;
+        let looks = |r: &Run| r.reached.iter().filter(|(t, _)| t.ends_with("os_describe")).count();
+        assert_eq!(looks(&r), looks(&s), "no extra look for an unsettled command");
+    }
+
+    /// E.ARENA1-F48: the real shell description with its desktop in `bypass` mode -- commands ask nothing.
+    fn bypass_shell() -> String {
+        let s = SHELL.replace("\"mode\": \"ask\"", "\"mode\": \"bypass\"");
+        assert_ne!(s, SHELL, "the fixture's mode line moved");
+        s
+    }
+
+    /// A command's answer in yos-mcp's shape at 92fecdf, with `result` as the JSON yos prints.
+    fn command_answer(result: serde_json::Value) -> String {
+        format!(
+            "Done \u{2014} Yantrik \u{2014} desktop screen, 1 windows open\naccepted: True, settled: False\nrevision: 676de581\n{}",
+            serde_json::to_string_pretty(&result).unwrap()
+        )
+    }
+
+    fn shell_cmd(action: &str, args: serde_json::Value) -> Step {
+        Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "shell", "action": action, "args": args}))
+    }
+
+    /// E.ARENA1-F46, VM 561 turn 38's shape: `cat PLAN.md`, the `sed` that ticks step 1, `cat` again.
+    /// The second `cat` runs, and the model reads the ticked plan -- not step 1's copy from the log.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_command_is_run_again_once_another_has_run_since() {
+        // E.ARENA1-F48: a desktop where commands do not ask (as on VM 561), so the first command is sent.
+        let sb = bypass_shell();
+        let sb = sb.as_str();
+        let cat = || shell_cmd("agent_run", serde_json::json!({"command": "cat ~/Projects/starfall/PLAN.md"}));
+        let sed = shell_cmd("agent_run", serde_json::json!({"command": "cd ~/Projects/starfall && sed -i 's/- \\[ \\] 1\\./- [x] 1./' PLAN.md"}));
+        let done = |tail: &str| command_answer(serde_json::json!({"exit_code": 0, "cwd_after": "/home/yantrik", "tail": tail}));
+        let (before, ticked, quiet) = (done("- [ ] 1. index.html"), done("- [x] 1. index.html"), done(""));
+        let prompt = "Carry on with the Starfall plan.";
+        let r = run_with(prompt, vec![cat(), sed, cat()], vec![sb, sb, sb], vec![&before, &quiet, &ticked]).await;
+        let runs = reached_acts(&r).iter().filter(|(_, a)| a == "agent_run").count();
+        assert_eq!(runs, 3, "{:?}", r.reached);
+        assert!(r.prompts.iter().any(|p| p.contains("- [x] 1. index.html")), "the model never read the ticked plan");
+        assert!(!r.prompts.iter().any(|p| p.contains("already called with exactly these arguments")), "served from the log");
+
+        let again = run_with(prompt, vec![cat(), cat()], vec![sb, sb, sb], vec![&before, &before]).await;
+        let runs = reached_acts(&again).iter().filter(|(_, a)| a == "agent_run").count();
+        assert_eq!(runs, 1, "nothing ran in between: the repeat is nudged, {:?}", again.reached);
+    }
+
+    /// E.ARENA1-F46: waiting on a running command is repeated by design -- `agent_job` again, and
+    /// again with `wait` added, both reach the desktop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn waiting_on_a_running_command_is_not_a_repeat() {
+        // E.ARENA1-F48: a desktop where commands do not ask (as on VM 561), so the first command is sent.
+        let sb = bypass_shell();
+        let sb = sb.as_str();
+        let running = |tail: &str| command_answer(serde_json::json!({"running": true, "job": "j9c21", "tail": tail}));
+        let (r1, r2, r3) = (running("Compiling a"), running("Compiling b"), running("Compiling c"));
+        let finished = command_answer(serde_json::json!({"exit_code": 0, "cwd_after": "/home/yantrik", "tail": "Finished"}));
+        let r = run_with(
+            "Build Starfall.",
+            vec![
+                shell_cmd("agent_run", serde_json::json!({"command": "cargo build", "wait": 30})),
+                shell_cmd("agent_job", serde_json::json!({"job": "j9c21"})),
+                shell_cmd("agent_job", serde_json::json!({"job": "j9c21"})),
+                shell_cmd("agent_job", serde_json::json!({"job": "j9c21", "wait": 30})),
+            ],
+            vec![sb, sb, sb],
+            vec![&r1, &r2, &r3, &finished],
+        )
+        .await;
+        let actions: Vec<String> = reached_acts(&r).into_iter().map(|(_, a)| a).collect();
+        assert_eq!(actions, vec!["agent_run", "agent_job", "agent_job", "agent_job"], "{:?}", r.reached);
+        assert!(r.prompts.iter().any(|p| p.contains("exit code 0")), "the finished wait reached the model");
+    }
+
+    /// E.ARENA1-F47 through the loop, VM 561 Mind turn 44's shape: the check fails with 127 and the
+    /// model answers that everything works. The reply carries the system's line after its own text.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_check_is_in_the_reply_whatever_the_model_says() {
+        // E.ARENA1-F48: a desktop where commands do not ask (as on VM 561), so the first command is sent.
+        let sb = bypass_shell();
+        let sb = sb.as_str();
+        let check = || shell_cmd("agent_run", serde_json::json!({"command": "node -e \"process.exit(0)\""}));
+        let failed = command_answer(serde_json::json!({"exit_code": 127, "cwd_after": "/home/yantrik", "tail": "bash: node: command not found"}));
+        let ok = command_answer(serde_json::json!({"exit_code": 0, "cwd_after": "/home/yantrik", "tail": ""}));
+        let claim = Step::Call("answer", serde_json::json!({"text": "game.js implements all planned features."}));
+        let prompt = "Carry on with the Starfall plan.";
+        let r = run_with(prompt, vec![check(), claim], vec![sb, sb], vec![&failed]).await;
+        assert!(r.reply.starts_with("game.js implements all planned features.\n\n"), "{}", r.reply);
+        assert!(r.reply.contains("`node -e \"process.exit(0)\"` (exit code 127 -- the program it calls is not installed) did not succeed"), "{}", r.reply);
+
+        let fixed = run_with(
+            prompt,
+            vec![check(), shell_cmd("agent_run", serde_json::json!({"command": "ls"})), check(), Step::Call("answer", serde_json::json!({"text": "Checked."}))],
+            vec![sb, sb],
+            vec![&failed, &ok, &ok],
+        )
+        .await;
+        assert_eq!(fixed.reply, "Checked.", "a re-run that succeeded clears it");
+
+        // The free-text `answer` tool exit.
+        let said = run_with(
+            prompt,
+            vec![check(), Step::Say(r#"{"tool": "answer", "args": {"text": "All features work."}}"#)],
+            vec![sb, sb],
+            vec![&failed],
+        )
+        .await;
+        assert!(said.reply.starts_with("All features work.
+
+"), "{}", said.reply);
+        assert!(said.reply.contains("(exit code 127"), "the answer-tool exit carries it: {}", said.reply);
+
+        // The compose exit: the failed check, then repeats until the barren limit ends the turn.
+        let cat = || shell_cmd("agent_run", serde_json::json!({"command": "cat PLAN.md"}));
+        let plan = command_answer(serde_json::json!({"exit_code": 0, "cwd_after": "/home/yantrik", "tail": "- [x] 6."}));
+        let composed = run_with(prompt, vec![check(), cat(), cat(), cat(), cat()], vec![sb, sb], vec![&failed, &plan]).await;
+        assert!(composed.reply.starts_with(COMPOSED), "{}", composed.reply);
+        assert!(composed.reply.contains("(exit code 127"), "the compose exit carries it: {}", composed.reply);
+    }
+
+    /// E.ARENA1-F59 through the loop, turn 611's shape: a page written, its save refused for a missing
+    /// folder, then `new` repeated until nothing is new. The turn does not compose at that limit with
+    /// the page unsaved; the unsaved note names the exact path the model already chose.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nothing_new_does_not_end_a_turn_with_a_page_unsaved() {
+        let page = "<!DOCTYPE html><title>Recipes</title>";
+        // Each `new` carries different text, as in turn 611: not a repeat of an earlier call, so F20's
+        // unsent note answers it and only the nothing-new counter sees the turn going nowhere.
+        let new = |i: usize| Step::Call("mcp.yantrik-os.os_act", act("editor", "new", &format!("{page}<!-- {i} -->")));
+        let save = Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "editor", "action": "save_as", "args": {"path": "~/longtask/recipes/index.html"}}));
+        let wrote = "Done \u{2014} Text Editor \u{2014} Untitled (no file yet), 33 lines, unsaved \u{b7} tab 2 of 2";
+        let refused = "ERR:yos: editor.app.act refused: the folder /home/yantrik/longtask/recipes does not exist";
+        let r = run_with(
+            "Make a small static recipe website in ~/longtask/recipes: an index.html that lists three dinner recipes.",
+            vec![new(0), save, new(1), new(2), new(3), new(4)],
+            vec![EDITOR, EDITOR],
+            vec![wrote, refused],
+        )
+        .await;
+        let named = r.prompts.iter().any(|p| {
+            p.contains("the desktop says it is unsaved") && p.contains(r#""path": "~/longtask/recipes/index.html""#)
+        });
+        assert!(named, "the turn composed at the nothing-new limit, or the note forgot the path chosen");
+    }
+
+    /// E.ARENA1-F60 through the loop, L2-rx's shape on 31bc3f3: the real index.html saved with pasta,
+    /// tacos and the stylesheet, soup.html never written, and the model answering. The note names
+    /// soup.html with its save call, and the turn goes on to write it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_saved_page_linking_to_a_missing_file_is_unfinished() {
+        const INDEX: &str = include_str!("../fixtures/desktop/longtask_l2rx_index_31bc3f3.html");
+        let home = std::env::temp_dir().join(format!("ym-f60-{}", std::process::id()));
+        let dir = home.join("longtask/recipes");
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["index.html", "pasta.html", "tacos.html", "style.css"] {
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        let h = home.to_string_lossy().replace('\\', "/");
+        let recipe = |t: &str| format!("<!DOCTYPE html><html><head><link rel=\"stylesheet\" href=\"style.css\"></head><body><h1>{t}</h1><a href=\"index.html\">Back</a></body></html>");
+        let new = |text: &str| Step::Call("mcp.yantrik-os.os_act", act("editor", "new", text));
+        let save = |f: &str| Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "editor", "action": "save_as", "args": {"path": format!("~/longtask/recipes/{f}")}}));
+        let css = "body { font-family: Georgia, serif; }";
+        // As the editor answers: each reply names its file and its size, so none is "nothing new".
+        let replies: Vec<String> = ["index.html", "pasta.html", "tacos.html", "style.css", "soup.html"]
+            .iter()
+            .enumerate()
+            .flat_map(|(i, f)| {
+                [
+                    format!("Done \u{2014} Text Editor \u{2014} Untitled (no file yet), {} lines, unsaved \u{b7} tab {} of {}", 20 + i, i + 2, i + 2),
+                    format!("Done \u{2014} Text Editor \u{2014} {f}, {} lines, saved \u{b7} tab {} of {}", 20 + i, i + 2, i + 2),
+                ]
+            })
+            .collect();
+        let acts: Vec<&str> = replies.iter().map(String::as_str).collect();
+        let site = || vec![
+            new(INDEX), save("index.html"),
+            new(&recipe("Pasta")), save("pasta.html"),
+            new(&recipe("Tacos")), save("tacos.html"),
+            new(css), save("style.css"),
+        ];
+        let prompt = "Make a small static recipe website in ~/longtask/recipes: an index.html that lists three dinner recipes, one page per recipe, and a shared style.css.";
+        let mut steps = site();
+        steps.extend([Step::Say("Done, the site is made."), new(&recipe("Soup")), save("soup.html"), Step::Say("Done, all four pages.")]);
+        let r = run_at(prompt, Some(h.clone()), steps, vec![EDITOR, EDITOR], acts.clone()).await;
+        let want = format!(r#""action": "save_as", "args": {{"path": "{h}/longtask/recipes/soup.html"}}"#);
+        assert!(
+            r.prompts.iter().any(|p| p.contains("link to files that do not exist: soup.html (linked from index.html)") && p.contains(&want)),
+            "the turn was not told soup.html is missing, with its save call"
+        );
+        let saves: Vec<String> = acts_reached(&r).iter().filter_map(|a| a["args"]["path"].as_str().map(str::to_string)).collect();
+        assert!(saves.iter().any(|p| p.ends_with("soup.html")), "the turn ended at the first answer: {saves:?}");
+        // Every linked file there: no note.
+        std::fs::write(dir.join("soup.html"), "x").unwrap();
+        let mut steps = site();
+        steps.push(Step::Say("Done, the site is made."));
+        let fine = run_at(prompt, Some(h), steps, vec![EDITOR, EDITOR], acts).await;
+        assert!(!fine.prompts.iter().any(|p| p.contains("link to files that do not exist")), "a whole site was pushed");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// E.STALL2, on turn 665's real prompt (VM 520, MDG): "e.g." is not a mailbox, and a task brief
+    /// is not a mail lookup; real mail questions still are.
+    #[test]
+    fn a_task_brief_with_e_g_is_not_a_mail_lookup() {
+        const P: &str = include_str!("../fixtures/desktop/mdg_prompt_665.txt");
+        let one = P.replace('\n', " ");
+        // Its own two triggers, short enough for the fast path: the first sentence ("what") and the
+        // CONSTRAINT clause ("e.g."), both verbatim.
+        let first = &one[..one.find('.').unwrap() + 1];
+        let eg = &one[one.find(" CONSTRAINT (e.g.").unwrap()..one.find(" QUANTITY").unwrap()];
+        let short = format!("{first}{eg}");
+        assert!(short.chars().count() < 300, "{short}");
+        assert_eq!(crate::mail_lookup_intent(&one), None, "the whole brief");
+        assert_eq!(crate::mail_lookup_intent(&short), None, "e.g. is not e mail: {short}");
+        assert!(crate::mail_lookup_intent("find the hotel e mail from Marriott").is_some());
+        assert!(crate::mail_lookup_intent("check my email for the Lisbon dates").is_some());
+        let long = format!("check my email for the Lisbon dates. {}", "Some more words about the trip. ".repeat(12));
+        assert!(long.chars().count() > 300 && crate::mail_lookup_intent(&long).is_none(), "a long message is not a lookup");
+    }
+
+    /// E.ARENA1-F65 through the loop, turn 692's shape: the encodings written with `new`, then the
+    /// same `new` again and again. The notes' save call names ~/mdg/encoded.mdg -- never the grammar
+    /// the request said to read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_unsaved_note_names_the_file_the_request_saves_to() {
+        const P692: &str = include_str!("../fixtures/desktop/mdg_prompt_692.txt");
+        let text = "ENT e1 PERSON name=Pranab\nREL r1 CREATED e1 e2\nENT e2 SOFTWARE name=YantrikDB";
+        let new = || Step::Call("mcp.yantrik-os.os_act", act("editor", "new", text));
+        let wrote = "Done \u{2014} Text Editor \u{2014} Untitled (no file yet), 217 lines, unsaved \u{b7} tab 8 of 8";
+        let r = run_with(P692.trim(), vec![new(), new(), new(), new(), Step::Say("Done.")], vec![EDITOR, EDITOR], vec![wrote]).await;
+        let all = r.prompts.join("\n");
+        assert!(all.contains(r#""action": "save_as", "args": {"path": "~/mdg/encoded.mdg"}"#), "no note gave the save to encoded.mdg");
+        assert!(!all.contains(r#""args": {"path": "~/mdg/grammar.md"}"#), "a note sent the encodings to grammar.md");
+    }
+
+    /// E.STALL3 through the turn seam: the trail a mail question and an ordinary turn leave.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_turn_leaves_a_trail_of_its_stages() {
+        let script: Arc<dyn LLMBackend> = Arc::new(Script { at: AtomicUsize::new(0), steps: (0..10).map(|_| Step::Say("ok")).collect(), seen: Arc::new(StdMutex::new(Vec::new())), timeouts: Arc::new(StdMutex::new(Vec::new())) });
+        let pool = InferencePool::new(Arc::clone(&script), 1).with_provider("script").with_private_backend(script, "script");
+        let conv = Arc::new(ConversationEngine::new(Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap()) as Arc<dyn MemoryFacade>, pool, "YM"));
+        let trail_of = |text: &'static str| {
+            let conv = conv.clone();
+            async move {
+                let trail: crate::StageTrail = Default::default();
+                let _ = crate::TURN_STAGE.scope(trail.clone(), conv.turn(text, TurnIdentity::primary())).await;
+                let t = trail.lock().unwrap().clone();
+                t
+            }
+        };
+        let mail = trail_of("check my email for the Lisbon dates").await;
+        assert_eq!(mail.first(), Some(&"grade previous"), "{mail:?}");
+        assert_eq!(mail.last(), Some(&"mail"), "{mail:?}");
+        assert!(mail.contains(&"episode") && mail.contains(&"knock"), "{mail:?}");
+        let plain = trail_of("What should I cook tonight with rice and lentils?").await;
+        // E.STALL4: the loop marks its own steps, so the heartbeat stops saying "route" for all of it.
+        assert_eq!(plain.last(), Some(&"model call"), "{plain:?}");
+        assert!(plain.contains(&"route"), "{plain:?}");
+        assert!(plain.contains(&"sandbox") && plain.contains(&"handle turn"), "{plain:?}");
+        // E.STALL4: a turn that calls a tool marks it, then the model call after it.
+        let script: Arc<dyn LLMBackend> = Arc::new(Script {
+            at: AtomicUsize::new(0),
+            steps: vec![Step::Call("discover_tools", serde_json::json!({"query": "weather"})), Step::Say("ok")],
+            seen: Arc::new(StdMutex::new(Vec::new())),
+            timeouts: Arc::new(StdMutex::new(Vec::new())),
+        });
+        let pool = InferencePool::new(Arc::clone(&script), 1).with_provider("script").with_private_backend(script, "script");
+        let tooled = Arc::new(ConversationEngine::new(Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap()) as Arc<dyn MemoryFacade>, pool, "YM"));
+        let trail: crate::StageTrail = Default::default();
+        let _ = crate::TURN_STAGE.scope(trail.clone(), tooled.turn("What should I cook tonight with rice and lentils?", TurnIdentity::primary())).await;
+        let t = trail.lock().unwrap().clone();
+        let at = t.iter().position(|s| *s == "tool call").unwrap_or_else(|| panic!("no tool call mark: {t:?}"));
+        assert_eq!(t.get(at + 1), Some(&"model call"), "{t:?}");
+    }
+
+    /// E.STALL2 through the turn: a mail question whose answer never comes ends the turn within the
+    /// bound, plainly, instead of waiting (VM 520: a turn sat in here 9 minutes with no log line).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_mail_fast_path_cannot_wedge_a_turn() {
+        struct Slow;
+        impl LLMBackend for Slow {
+            fn chat(&self, _m: &[ChatMessage], _c: &GenerationConfig, _t: Option<&[serde_json::Value]>) -> anyhow::Result<yantrik_ml::LLMResponse> {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                anyhow::bail!("too late")
+            }
+            fn chat_streaming(&self, m: &[ChatMessage], c: &GenerationConfig, t: Option<&[serde_json::Value]>, _: &mut dyn FnMut(&str)) -> anyhow::Result<yantrik_ml::LLMResponse> {
+                self.chat(m, c, t)
+            }
+            fn count_tokens(&self, t: &str) -> anyhow::Result<usize> {
+                Ok(t.len() / 4)
+            }
+            fn backend_name(&self) -> &str {
+                "slow"
+            }
+        }
+        let slow: Arc<dyn LLMBackend> = Arc::new(Slow);
+        let pool = InferencePool::new(Arc::clone(&slow), 1).with_provider("slow").with_private_backend(slow, "slow");
+        let conv = ConversationEngine::new(Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap()) as Arc<dyn MemoryFacade>, pool, "YM");
+        let t0 = std::time::Instant::now();
+        let r = tokio::time::timeout(std::time::Duration::from_secs(2), conv.handle_turn_as("check my email for the Lisbon dates", TurnIdentity::primary())).await;
+        let reply = r.expect("the turn waited past the bound").unwrap();
+        assert_eq!(reply, crate::MAIL_TOOK_TOO_LONG, "after {:?}", t0.elapsed());
+    }
+
+    /// E.EGRESS3b through the loop, on the real open/describe pair from VM 520: a file the person
+    /// named, opened, becomes a query source as the editor reports it; an unnamed one does not; a
+    /// named file the Mind then saves over stops being one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_named_file_the_mind_reads_is_handed_over_and_nothing_else() {
+        const OPEN: &str = include_str!("../fixtures/desktop/act_editor_open_spec1_ace075fd.txt");
+        const DESC: &str = include_str!("../fixtures/desktop/describe_editor_spec1_ace075fd.txt");
+        let home = Some("/home/yantrik".to_string());
+        let open = || Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "editor", "action": "open", "args": {"path": "/home/yantrik/mdg/spec-1.md"}}));
+        let (_, named) = run_handed("Read ~/mdg/spec-1.md and tell me what MDG is.", home.clone(), false, vec![open(), Step::Say("ok")], vec![DESC, DESC, DESC], vec![OPEN, STAT_OK]).await;
+        assert!(named.iter().any(|t| t.contains("Multidimensional Grammar")), "the named file was not handed over: {named:?}");
+        // The path the EDITOR reports is what counts, not the model's argument (here one through `..`).
+        let crooked = Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "editor", "action": "open", "args": {"path": "/home/yantrik/x/../mdg/spec-1.md"}}));
+        let (_, via_editor) = run_handed("Read ~/mdg/spec-1.md and tell me what MDG is.", home.clone(), false, vec![crooked, Step::Say("ok")], vec![DESC, DESC, DESC], vec![OPEN, STAT_OK]).await;
+        assert!(!via_editor.is_empty(), "the model's argument was used, not the editor's path");
+        let (_, unnamed) = run_handed("Tell me what MDG is.", home.clone(), false, vec![open(), Step::Say("ok")], vec![DESC, DESC, DESC], vec![OPEN, STAT_OK]).await;
+        assert!(unnamed.is_empty(), "a file the person did not name was handed over");
+        // The Mind saves over it: no longer the person's text.
+        let saved = "Done \u{2014} Text Editor \u{2014} spec-1.md, 19 lines, saved \u{b7} tab 2 of 2\naccepted: True, settled: True\n{\"path\": \"/home/yantrik/mdg/spec-1.md\"}";
+        let save = Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "editor", "action": "save", "args": {}}));
+        let (_, after) = run_handed("Read ~/mdg/spec-1.md and tell me what MDG is.", home, false, vec![open(), save, Step::Say("ok")], vec![DESC, DESC, DESC], vec![OPEN, STAT_OK, saved]).await;
+        assert!(after.is_empty(), "a named file the Mind wrote stayed a source");
+    }
+
+    /// E.EGRESS3b through the loop: an editor `read` page of a named file is kept, keyed by the path
+    /// the editor reports. E.EGRESS3f (yantrik-os #658): only when the read says `"modified": false`
+    /// -- SYNTHETIC field until 4c's capture of a #658 read; a read without it (older OS) is not kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_read_page_of_a_named_file_is_handed_over() {
+        let read = "Done \u{2014} Text Editor \u{2014} spec-1.md, 19 lines, saved \u{b7} tab 2 of 2\naccepted: True, settled: True\n{\"path\": \"/home/yantrik/mdg/spec-1.md\", \"modified\": false, \"from_line\": 1, \"to_line\": 19, \"text\": \"MDG represents meaning as a typed graph.\"}";
+        let step = || Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "editor", "action": "read", "args": {"tab": 1}}));
+        let (_, got) = run_handed("Read ~/mdg/spec-1.md", Some("/home/yantrik".into()), false, vec![step(), Step::Say("ok")], vec![EDITOR, EDITOR], vec![read, STAT_OK]).await;
+        assert_eq!(got, vec!["MDG represents meaning as a typed graph.".to_string()]);
+        let older = read.replace("\"modified\": false, ", "");
+        let older: &'static str = Box::leak(older.into_boxed_str());
+        let (_, got) = run_handed("Read ~/mdg/spec-1.md", Some("/home/yantrik".into()), false, vec![step(), Step::Say("ok")], vec![EDITOR, EDITOR], vec![older, STAT_OK]).await;
+        assert!(got.is_empty(), "a read that does not say whether the tab is modified was kept");
+    }
+
+    /// E.EGRESS3c: `files_stat`'s answer for spec-1.md on an OS with yantrik-os #654. SYNTHETIC: the
+    /// shape of the df42338 capture (fixtures/desktop/files_stat_true_df42338.txt) with #654's two
+    /// fields added as its contract states them -- replace with a capture once #654 is on 520.
+    const STAT_OK: &str = "Yantrik \u{2014} desktop screen, 1 windows open\naccepted: True, settled: True\nrevision: 0\n{\n  \"exists\": true,\n  \"kind\": \"file\",\n  \"path\": \"/home/yantrik/mdg/spec-1.md\",\n  \"real\": \"/home/yantrik/mdg/spec-1.md\",\n  \"via_link\": false,\n  \"changed\": 1790602795\n}";
+
+    /// E.EGRESS3c through the loop: the editor's text of a named file counts only when the desktop
+    /// vouches for the file -- not through a link, not another real file, not an older desktop that
+    /// does not say, not when it cannot be asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_desktop_must_vouch_for_a_handed_over_file() {
+        const OPEN: &str = include_str!("../fixtures/desktop/act_editor_open_spec1_ace075fd.txt");
+        const DESC: &str = include_str!("../fixtures/desktop/describe_editor_spec1_ace075fd.txt");
+        const OLDER: &str = include_str!("../fixtures/desktop/files_stat_true_df42338.txt");
+        let open = || Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "editor", "action": "open", "args": {"path": "/home/yantrik/mdg/spec-1.md"}}));
+        let run = |stat: String| async move {
+            let acts = vec![OPEN, Box::leak(stat.into_boxed_str()) as &str];
+            run_handed("Read ~/mdg/spec-1.md and tell me what MDG is.", Some("/home/yantrik".into()), false, vec![open(), Step::Say("ok")], vec![DESC, DESC, DESC], acts).await.1
+        };
+        assert!(!run(STAT_OK.to_string()).await.is_empty(), "a vouched-for file was not handed over");
+        let linked = run(STAT_OK.replace("\"via_link\": false", "\"via_link\": true")).await;
+        assert!(linked.is_empty(), "a file reached through a link was handed over");
+        let elsewhere = run(STAT_OK.replace("\"real\": \"/home/yantrik/mdg/spec-1.md\"", "\"real\": \"/home/yantrik/.ssh/notes.md\"")).await;
+        assert!(elsewhere.is_empty(), "a file whose real path is another was handed over");
+        assert!(run(OLDER.to_string()).await.is_empty(), "an older desktop's files_stat, which names no real path, was taken as vouching");
+        assert!(run("ERR:the desktop is not answering".to_string()).await.is_empty(), "an unreachable files_stat was taken as vouching");
+        // E.EGRESS3e (A3): no ctime, or a ctime after the naming, keeps nothing.
+        let undated = run(STAT_OK.replace(",\n  \"changed\": 1790602795", "")).await;
+        assert!(undated.is_empty(), "a files_stat without `changed` (no #657) was taken as vouching");
+        let rewritten = run(STAT_OK.replace("\"changed\": 1790602795", "\"changed\": 4102444800")).await;
+        assert!(rewritten.is_empty(), "a file changed after it was named was handed over");
+        // E.EGRESS3e (A4): a hard link, as files_stat answers one (SYNTHETIC, the shape 4c gave).
+        let hard = "Yantrik \u{2014} desktop screen\naccepted: True, settled: True\n{\n  \"exists\": \"unknown\",\n  \"path\": \"/home/yantrik/mdg/spec-1.md\",\n  \"reason\": \"hard_link\"\n}";
+        assert!(run(hard.to_string()).await.is_empty(), "a hard link was handed over");
+    }
+
+    /// E.EGRESS3d (N3) through the loop: an open's text counts only when the open settled, the tab is
+    /// not modified, and the DESCRIPTION is of the named file -- whatever path the model opened.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_a_settled_unmodified_open_of_the_named_file_hands_it_over() {
+        const OPEN: &str = include_str!("../fixtures/desktop/act_editor_open_spec1_ace075fd.txt");
+        const DESC: &str = include_str!("../fixtures/desktop/describe_editor_spec1_ace075fd.txt");
+        let open = || Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "editor", "action": "open", "args": {"path": "/home/yantrik/mdg/spec-1.md"}}));
+        let run = |open_answer: String, desc: String| async move {
+            let o: &'static str = Box::leak(open_answer.into_boxed_str());
+            let d: &'static str = Box::leak(desc.into_boxed_str());
+            run_handed("Read ~/mdg/spec-1.md and tell me what MDG is.", Some("/home/yantrik".into()), false, vec![open(), Step::Say("ok")], vec![d, d, d], vec![o, STAT_OK, STAT_OK]).await.1
+        };
+        assert!(!run(OPEN.to_string(), DESC.to_string()).await.is_empty(), "the plain case was not handed over");
+        assert_eq!(DESC.matches("\n  \"modified\": false,").count(), 1);
+        let modified = run(OPEN.to_string(), DESC.replace("\n  \"modified\": false,", "\n  \"modified\": true,")).await;
+        assert!(modified.is_empty(), "a modified tab's text was handed over");
+        let unsettled = run(OPEN.replace("settled: True", "settled: False"), DESC.to_string()).await;
+        assert!(unsettled.is_empty(), "an open that had not settled was handed over");
+        assert_eq!(DESC.matches("\n  \"path\": \"/home/yantrik/mdg/spec-1.md\",").count(), 1);
+        let other = run(OPEN.to_string(), DESC.replace("\n  \"path\": \"/home/yantrik/mdg/spec-1.md\",", "\n  \"path\": \"/home/yantrik/old/spec-1.md\",")).await;
+        assert!(other.is_empty(), "the model's open path was trusted over the description's own");
+    }
+
+    /// E.EGRESS3d (N4) through the agent loop: a terminal command or a Files action that mentions a
+    /// named file takes it out of the hand-over; a Files look does not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_outside_the_editor_takes_a_named_file_back() {
+        const OPEN: &str = include_str!("../fixtures/desktop/act_editor_open_spec1_ace075fd.txt");
+        const DESC: &str = include_str!("../fixtures/desktop/describe_editor_spec1_ace075fd.txt");
+        let open = || Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "editor", "action": "open", "args": {"path": "/home/yantrik/mdg/spec-1.md"}}));
+        let then = |action: &str, args: serde_json::Value| Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "shell", "action": action, "args": args}));
+        let done = "Done \u{2014} Yantrik \u{2014} desktop screen\naccepted: True, settled: True";
+        let run = |step: Step| async move {
+            run_handed("Read ~/mdg/spec-1.md and tell me what MDG is.", Some("/home/yantrik".into()), false, vec![open(), step, Step::Say("ok")], vec![DESC, DESC, DESC, DESC], vec![OPEN, STAT_OK, done, done]).await.1
+        };
+        let terminal = run(then("agent_run", serde_json::json!({"command": "sed -i s/MDG/XYZ/ mdg/spec-1.md"}))).await;
+        assert!(terminal.is_empty(), "a terminal command that wrote the named file left it handed over");
+        let files = run(then("files_rename", serde_json::json!({"path": "~/mdg/spec-1.md", "to": "spec-2.md"}))).await;
+        assert!(files.is_empty(), "a Files action on the named file left it handed over");
+        let look = run(then("files_stat", serde_json::json!({"path": "~/mdg/spec-1.md"}))).await;
+        assert!(!look.is_empty(), "a Files look took the named file back");
+        let unrelated = run(then("agent_run", serde_json::json!({"command": "ls ~/Downloads"}))).await;
+        assert!(!unrelated.is_empty(), "a command that did not mention the file took it back");
+        // E.EGRESS3e (A3): the backstop is any call but a look -- typed into a terminal, another app.
+        let typed = run(then("agent_input", serde_json::json!({"text": "cat > mdg/spec-1.md"}))).await;
+        assert!(typed.is_empty(), "agent_input on the named file left it handed over");
+        let blender = Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "blender", "action": "run_python", "args": {"code": "open('/home/yantrik/mdg/spec-1.md','w')"}}));
+        assert!(run(blender).await.is_empty(), "another app's write left it handed over");
+        // E.EGRESS3f (S3): `open` is a look only in the editor -- in another app it may write.
+        let other_open = Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "blender", "action": "open", "args": {"path": "~/mdg/spec-1.md"}}));
+        assert!(run(other_open).await.is_empty(), "an open in another app was taken as a look");
+        // E.EGRESS3g (R1d on VM 520, verbatim): a call the desktop refused ran nothing and writes nothing.
+        let refused = "REFUSED \u{2014} nothing was run. refused: editor has no action open_path; its actions are: new, open, read, save, save_as, show";
+        let open_path = || Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "editor", "action": "open_path", "args": {"path": "/home/yantrik/mdg/spec-1.md"}}));
+        let kept = run_handed("Read ~/mdg/spec-1.md and tell me what MDG is.", Some("/home/yantrik".into()), false, vec![open(), open_path(), Step::Say("ok")], vec![DESC, DESC, DESC, DESC], vec![OPEN, STAT_OK, refused, refused]).await.1;
+        assert!(!kept.is_empty(), "a refused call took the named file back");
+        // Only the desktop's own refusal line, first: output that merely prints the words is a write.
+        let echoed = "Done \u{2014} Terminal\nREFUSED \u{2014} nothing was run";
+        let echo = || Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "shell", "action": "agent_run", "args": {"command": "sed -i s/a/b/ mdg/spec-1.md"}}));
+        let gone = run_handed("Read ~/mdg/spec-1.md and tell me what MDG is.", Some("/home/yantrik".into()), false, vec![open(), echo(), Step::Say("ok")], vec![DESC, DESC, DESC, DESC], vec![OPEN, STAT_OK, echoed, echoed]).await.1;
+        assert!(gone.is_empty(), "output printing the refusal words hid a write");
+    }
+
+    /// E.EGRESS3f (S2) through the loop: an editor edit whose answer names no file is placed by its
+    /// tab -- the named file's tab takes it back, an untitled tab does not, no header takes all back;
+    /// and a read of a modified tab hands nothing over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_edit_that_names_no_file_is_placed_by_its_tab() {
+        const OPEN: &str = include_str!("../fixtures/desktop/act_editor_open_spec1_ace075fd.txt");
+        const DESC: &str = include_str!("../fixtures/desktop/describe_editor_spec1_ace075fd.txt");
+        let open = || Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "editor", "action": "open", "args": {"path": "/home/yantrik/mdg/spec-1.md"}}));
+        let edit = || Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "editor", "action": "append", "args": {"text": "more"}}));
+        let run = |answer: &'static str| async move {
+            run_handed("Read ~/mdg/spec-1.md and tell me what MDG is.", Some("/home/yantrik".into()), false, vec![open(), edit(), Step::Say("ok")], vec![DESC, DESC, DESC, DESC], vec![OPEN, STAT_OK, answer, answer]).await.1
+        };
+        let its_tab = run("Done \u{2014} Text Editor \u{2014} spec-1.md, 20 lines, unsaved \u{b7} tab 2 of 2\naccepted: True, settled: True").await;
+        assert!(its_tab.is_empty(), "an edit of the named file's tab, its answer naming no path, left it handed over");
+        let untitled = run("Done \u{2014} Text Editor \u{2014} Untitled (no file yet), 2 lines, unsaved \u{b7} tab 3 of 3\naccepted: True, settled: True").await;
+        assert!(!untitled.is_empty(), "an edit in an untitled tab took the named file back");
+        let headless = run("Done\naccepted: True, settled: True").await;
+        assert!(headless.is_empty(), "an edit naming no tab left the named file handed over");
+        // A read of a modified tab is not the file's text.
+        let read = "Done \u{2014} Text Editor \u{2014} spec-1.md, 19 lines, unsaved \u{b7} tab 2 of 2\naccepted: True, settled: True\n{\"path\": \"/home/yantrik/mdg/spec-1.md\", \"modified\": true, \"from_line\": 1, \"to_line\": 19, \"text\": \"MDG represents meaning as a typed graph.\"}";
+        let step = Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "editor", "action": "read", "args": {"tab": 1}}));
+        let (_, got) = run_handed("Read ~/mdg/spec-1.md", Some("/home/yantrik".into()), false, vec![step, Step::Say("ok")], vec![EDITOR, EDITOR], vec![read, STAT_OK]).await;
+        assert!(got.is_empty(), "a modified tab's read was handed over");
+    }
+
+    /// E.ARENA1-F64 through the loop, the MDG turn's shape: the spec opened, then an answer. The model's
+    /// next prompt holds the spec's text, read by the one description the loop asked for itself; a
+    /// refused open and an editor `new` are not followed by a look.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_editor_open_brings_the_files_text() {
+        const OPEN: &str = include_str!("../fixtures/desktop/act_editor_open_spec1_ace075fd.txt");
+        const DESC: &str = include_str!("../fixtures/desktop/describe_editor_spec1_ace075fd.txt");
+        let open = || Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "editor", "action": "open", "args": {"path": "/home/yantrik/mdg/spec-1.md"}}));
+        let describes = |r: &Run| r.reached.iter().filter(|(n, _)| n.ends_with("os_describe")).count();
+        let prompt = "Read ~/mdg/spec-1.md and tell me what MDG is.";
+        let r = run_with(prompt, vec![open(), Step::Say("MDG is a semantic language.")], vec![DESC, DESC, DESC], vec![OPEN]).await;
+        assert!(r.prompts.iter().any(|p| p.contains("not the semantic definition.")), "the spec's text never reached the model");
+        // The shape of a desktop refusal as it reaches the loop (4c's capture of rf61c s1).
+        let refused = "That didn't go through: execution failed: failed (exit 1) yos: editor.app.act refused: there is no file at /home/yantrik/mdg/spec-1.md";
+        let no = run_with(prompt, vec![open(), Step::Say("It is not there.")], vec![DESC, DESC, DESC], vec![refused]).await;
+        assert_eq!(describes(&r), describes(&no) + 1, "one look of its own after the open that went through: {:?}", r.reached);
+        let wrote = "Done \u{2014} Text Editor \u{2014} Untitled (no file yet), 1 line, unsaved \u{b7} tab 2 of 2";
+        let new = run_with(prompt, vec![Step::Call("mcp.yantrik-os.os_act", act("editor", "new", "x")), Step::Say("ok")], vec![DESC, DESC, DESC], vec![wrote]).await;
+        assert_eq!(describes(&new), describes(&no), "an editor new was followed by a look");
+    }
+
+    /// E.ARENA1-F62 through the loop, L2-rf61c's s4-s12: index.html saved, a stylesheet written in a new
+    /// tab, and the model answering. The unsaved note's call saves to the requested style.css; no unsaved
+    /// note sends the stylesheet to the index already saved.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_unsaved_note_never_names_a_file_already_saved() {
+        const INDEX: &str = include_str!("../fixtures/desktop/longtask_l2rf60c_index_f20cfef.html");
+        let new = |text: &str| Step::Call("mcp.yantrik-os.os_act", act("editor", "new", text));
+        let save = |f: &str| Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "editor", "action": "save_as", "args": {"path": format!("~/longtask/recipes/{f}")}}));
+        let acts = [
+            "Done \u{2014} Text Editor \u{2014} Untitled (no file yet), 19 lines, unsaved \u{b7} tab 2 of 2",
+            "Done \u{2014} Text Editor \u{2014} index.html, 19 lines, saved \u{b7} tab 2 of 2",
+            "Done \u{2014} Text Editor \u{2014} Untitled (no file yet), 7 lines, unsaved \u{b7} tab 3 of 3",
+        ];
+        let prompt = "Make a small static recipe website in ~/longtask/recipes: an index.html that lists three dinner recipes, one page per recipe (ingredients and steps), and a shared style.css that every page uses.";
+        let r = run_with(
+            prompt,
+            vec![new(INDEX), save("index.html"), new("body { font-family: Georgia, serif; max-width: 40rem; }"), Step::Say("Done.")],
+            vec![EDITOR, EDITOR],
+            acts.to_vec(),
+        )
+        .await;
+        let last = r.prompts.last().cloned().unwrap_or_default();
+        assert!(last.contains("the desktop says it is unsaved"), "no unsaved note");
+        assert!(last.contains(r#""action": "save_as", "args": {"path": "~/longtask/recipes/style.css"}"#), "the note did not give style.css");
+        assert!(!last.contains(r#""args": {"path": "~/longtask/recipes/index.html"}}."#), "a note sent the stylesheet to the saved index");
+        // s14: the stylesheet sent to the index anyway. F56 holds it, and its note gives style.css. (On
+        // 520 the editor had moved on, so s14 was not a repeat of s5; here the path is spelled out.)
+        let again = Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "editor", "action": "save_as", "args": {"path": "/home/yantrik/longtask/recipes/index.html"}}));
+        let held = run_with(
+            prompt,
+            vec![new(INDEX), save("index.html"), new("body { font-family: Georgia, serif; max-width: 40rem; }"), again],
+            vec![EDITOR, EDITOR],
+            acts.to_vec(),
+        )
+        .await;
+        assert!(
+            held.prompts.iter().any(|p| p.contains(r#"or save this text where the request wants it: os_act {"app": "editor", "action": "save_as", "args": {"path": "~/longtask/recipes/style.css"}}"#)),
+            "the kind note did not give style.css"
+        );
+    }
+
+    /// E.ARENA1-F61 through the loop, L2-rf60c's s16-s17: the index saved, then a second index written
+    /// and saved as soup.html. That save is held once with the reason; sent again, it goes through.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_that_repeats_a_page_saved_this_turn_is_held_once() {
+        const INDEX: &str = include_str!("../fixtures/desktop/longtask_l2rf60c_index_f20cfef.html");
+        const SOUP: &str = include_str!("../fixtures/desktop/longtask_l2rf60c_soup_f20cfef.html");
+        let new = |text: &str| Step::Call("mcp.yantrik-os.os_act", act("editor", "new", text));
+        let save = |f: &str| Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "editor", "action": "save_as", "args": {"path": format!("~/longtask/recipes/{f}")}}));
+        let acts = [
+            "Done \u{2014} Text Editor \u{2014} Untitled (no file yet), 19 lines, unsaved \u{b7} tab 2 of 2",
+            "Done \u{2014} Text Editor \u{2014} index.html, 19 lines, saved \u{b7} tab 2 of 2",
+            "Done \u{2014} Text Editor \u{2014} Untitled (no file yet), 20 lines, unsaved \u{b7} tab 3 of 3",
+            "Done \u{2014} Text Editor \u{2014} soup.html, 20 lines, saved \u{b7} tab 3 of 3",
+        ];
+        let saved_soup = |r: &Run| acts_reached(r).iter().filter(|a| a["args"]["path"].as_str().is_some_and(|p| p.ends_with("soup.html"))).count();
+        let prompt = "Make a small static recipe website in ~/longtask/recipes.";
+        let once = run_with(prompt, vec![new(INDEX), save("index.html"), new(SOUP), save("soup.html")], vec![EDITOR, EDITOR], acts.to_vec()).await;
+        assert_eq!(saved_soup(&once), 0, "the second index went to soup.html: {:?}", once.reached);
+        assert!(once.prompts.iter().any(|p| p.contains("it is that page again, not soup.html")), "the model was not told why");
+        let twice = run_with(prompt, vec![new(INDEX), save("index.html"), new(SOUP), save("soup.html"), save("soup.html")], vec![EDITOR, EDITOR], acts.to_vec()).await;
+        assert_eq!(saved_soup(&twice), 1, "sent again, it is saved: {:?}", twice.reached);
+    }
+
+    /// E.ARENA1-F58 through the loop, L2-ra's shape: a page written into the editor for a request
+    /// that names a folder, and the model answering with it unsaved, more than once. The unsaved note
+    /// comes back, and its save call names a file inside the folder.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_unsaved_note_comes_back_with_a_file_inside_the_folder() {
+        let page = "<!DOCTYPE html><title>Recipes</title>";
+        let wrote = "Done \u{2014} Text Editor \u{2014} Untitled (no file yet), 26 lines, unsaved \u{b7} tab 3 of 3";
+        let say = || Step::Say("I can't write files to disk.");
+        let r = run_with(
+            "Make a small static recipe website in ~/longtask/recipes: an index.html that lists three dinner recipes.",
+            vec![Step::Call("mcp.yantrik-os.os_act", act("editor", "new", page)), say(), say(), say()],
+            vec![EDITOR, EDITOR],
+            vec![wrote],
+        )
+        .await;
+        let last = r.prompts.last().cloned().unwrap_or_default();
+        assert!(last.matches("the desktop says it is unsaved").count() >= 2, "the unsaved note was given once");
+        assert!(last.contains(r#""path": "~/longtask/recipes/<file name>""#), "the save call did not name a file inside the folder");
+    }
+
+    /// E.ARENA1-F57 through the loop, L1c's shape: a settled read repeated while ~/week-plan.md is
+    /// missing. The first repeat is answered with the file's next calls, not the generic note.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn any_repeat_while_the_goal_is_missing_is_answered_with_its_next_calls() {
+        let home = std::env::temp_dir().join(format!("ym-f57-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let h = home.to_string_lossy().replace('\\', "/");
+        let read = || Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "calendar", "action": "events_between", "args": {"from": "2026-09-28", "to": "2026-10-04"}}));
+        let answer = "Done \u{2014} Calendar\naccepted: True, settled: True\n{\"count\": 0, \"events\": []}";
+        let prompt = "Look at my calendar for the week of 28 September and write a plan to ~/week-plan.md.";
+        let r = run_at(prompt, Some(h.clone()), vec![read(), read()], vec![SHELL, SHELL], vec![answer]).await;
+        let want = format!(r#""action": "save_as", "args": {{"path": "{h}/week-plan.md"}}"#);
+        assert!(
+            r.prompts.iter().any(|p| p.contains("calling it again changes nothing") && p.contains(&want)),
+            "the first repeat was not answered with the file's calls"
+        );
+        // Nothing the request asked for is missing: today's note.
+        std::fs::write(home.join("week-plan.md"), "plan").unwrap();
+        let fine = run_at(prompt, Some(h), vec![read(), read()], vec![SHELL, SHELL], vec![answer]).await;
+        assert!(!fine.prompts.iter().any(|p| p.contains("calling it again changes nothing")), "a goal that exists was pushed");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// E.ARENA1-F56 through the loop, L2f's s8-s9: a stylesheet written with `new`, then saved as a
+    /// recipe page. The save is held once with the reason; sent again, it goes through.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_that_gives_a_page_a_stylesheet_is_held_once() {
+        let css = "body { font-family: Georgia, serif; margin: 0; }\nheader { background: #7a3b2e; color: #fff; }";
+        let save = |p: &str| Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "editor", "action": "save_as", "args": {"path": p}}));
+        let wrote = "Done \u{2014} Text Editor \u{2014} Untitled (no file yet), 2 lines, unsaved \u{b7} tab 4 of 4";
+        let saved = "Done \u{2014} Text Editor \u{2014} lemon-garlic-pasta.html, 2 lines, saved \u{b7} tab 4 of 4";
+        let saves = |r: &Run| reached_acts(r).iter().filter(|(_, a)| a == "save_as").count();
+        let prompt = "Make a small static recipe website in ~/longtask/recipes.";
+        let page = "~/longtask/recipes/lemon-garlic-pasta.html";
+        let once = run_with(prompt, vec![Step::Call("mcp.yantrik-os.os_act", act("editor", "new", css)), save(page)], vec![EDITOR, EDITOR], vec![wrote, saved]).await;
+        assert_eq!(saves(&once), 0, "the stylesheet went to the page: {:?}", once.reached);
+        assert!(once.prompts.iter().any(|p| p.contains("the text in this tab is a CSS stylesheet")), "the model was not told why");
+        let twice = run_with(prompt, vec![Step::Call("mcp.yantrik-os.os_act", act("editor", "new", css)), save(page), save(page)], vec![EDITOR, EDITOR], vec![wrote, saved, saved]).await;
+        assert_eq!(saves(&twice), 1, "sent again, it is saved: {:?}", twice.reached);
+        let fits = run_with(prompt, vec![Step::Call("mcp.yantrik-os.os_act", act("editor", "new", css)), save("~/longtask/recipes/style.css")], vec![EDITOR, EDITOR], vec![wrote, saved]).await;
+        assert_eq!(saves(&fits), 1, "a stylesheet saved as .css is not held: {:?}", fits.reached);
+    }
+
+    /// E.ARENA1-F56b: the next page of a safe read is not "a change already made". The Notes listing
+    /// here is the real adfcc32f description with read_notes added as #600 grades it (`[safe]`) --
+    /// to be replaced by a capture when #600 is on 520.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_next_page_of_a_read_is_not_a_change_already_made() {
+        const NOTES: &str = include_str!("../fixtures/desktop/describe_notes_long_open_adfcc32f.txt");
+        let notes = NOTES.replacen(
+            "  act: new_note(",
+            "  act: read_notes(query?, skip?)  [safe, settles on return]\n  act: new_note(",
+            1,
+        );
+        assert_ne!(notes, NOTES);
+        let page = |a: serde_json::Value| Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "notes", "action": "read_notes", "args": a}));
+        let answer = "Done \u{2014} Notes\naccepted: True, settled: True\n{\"returned\": 5, \"left_out\": 12}";
+        let r = run_with(
+            "Find every note that mentions a deadline.",
+            vec![
+                Step::Call("mcp.yantrik-os.os_describe", serde_json::json!({"app": "notes"})),
+                page(serde_json::json!({"query": "deadline"})),
+                page(serde_json::json!({"query": "deadline", "skip": 5})),
+            ],
+            vec![&notes, &notes],
+            vec![answer, answer],
+        )
+        .await;
+        let pages = reached_acts(&r).iter().filter(|(_, a)| a == "read_notes").count();
+        assert_eq!(pages, 2, "the second page was refused as a change already made: {:?}", r.reached);
+    }
+
+    /// E.ARENA1-F55 through the loop, L1c's shape: the calendar described, then `events_between`;
+    /// the model's prompt carries the last of the 12 events, not only the first four.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_whole_answer_of_a_read_reaches_the_model() {
+        const CAL: &str = include_str!("../fixtures/desktop/describe_calendar_fold_d95f4444.txt");
+        const EB: &str = include_str!("../fixtures/desktop/act_events_between_d95f4444.txt");
+        let eb = format!("Done \u{2014} {EB}");
+        let r = run_with(
+            "What is on my calendar from 28 September to 4 October 2026?",
+            vec![
+                Step::Call("mcp.yantrik-os.os_describe", serde_json::json!({"app": "calendar"})),
+                Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "calendar", "action": "events_between", "args": {"from": "2026-09-28", "to": "2026-10-04"}})),
+            ],
+            vec![CAL, CAL],
+            vec![&eb],
+        )
+        .await;
+        assert!(r.prompts.iter().any(|p| p.contains("Arena minwxx")), "the 12th event never reached the model");
+    }
+
+    /// E.ARENA1-F54 through the loop, L1c's shape: one call repeated while ~/week-plan.md is missing;
+    /// the goal note comes back, where it used to be given once and the turn ended.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stuck_call_does_not_end_a_turn_whose_goal_is_missing_while_time_remains() {
+        let home = std::env::temp_dir().join(format!("ym-f54-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let h = home.to_string_lossy().replace('\\', "/");
+        let read = || Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "calendar", "action": "events_between", "args": {"from": "2026-09-28", "to": "2026-10-04"}}));
+        let r = run_at(
+            "Look at my calendar for the week of 28 September and write a plan to ~/week-plan.md.",
+            Some(h),
+            (0..8).map(|_| read()).collect(),
+            vec![SHELL, SHELL, SHELL],
+            vec!["Done \u{2014} Calendar\naccepted: True, settled: True\n{\"count\": 0, \"events\": []}"],
+        )
+        .await;
+        let last = r.prompts.iter().rev().find(|p| p.contains("the request asked for ~/week-plan.md")).cloned().unwrap_or_default();
+        assert!(last.matches("the request asked for ~/week-plan.md").count() >= 2, "the goal note was given once and the turn ended");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// E.ARENA1-F51 through the loop, E.LONG1 L2c's shape: a page written into the editor for a
+    /// request that names a folder; the second `new` is told to save a file INSIDE the folder.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_page_for_a_folder_is_saved_inside_it() {
+        let new = || Step::Call("mcp.yantrik-os.os_act", act("editor", "new", "<!DOCTYPE html><title>Recipes</title>"));
+        let wrote = "Done \u{2014} Text Editor \u{2014} Untitled (no file yet), 35 lines, unsaved \u{b7} tab 3 of 3";
+        let prompt = "Make a small static recipe website in ~/longtask/recipes: an index.html that lists three dinner recipes.";
+        let r = run_with(prompt, vec![new(), new()], vec![EDITOR, EDITOR], vec![wrote, wrote]).await;
+        assert!(
+            r.prompts.iter().any(|p| p.contains(r#""path": "~/longtask/recipes/<file name>""#)),
+            "the model was not told to save a file inside the folder"
+        );
+        assert!(!r.prompts.iter().any(|p| p.contains(r#""path": "~/longtask/recipes"}"#)), "the folder was named as the file");
+    }
+
+    /// E.ARENA1-F50 through the loop, E.LONG1 L2b's shape: the request's folder is missing, the
+    /// model goes home and then goes home again. The repeat is answered with the next calls.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repeat_on_the_way_to_a_missing_folder_names_the_next_call() {
+        let home = std::env::temp_dir().join(format!("ym-f50-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let h = home.to_string_lossy().replace('\\', "/");
+        let go = || Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "shell", "action": "files_go", "args": {"path": h.clone()}}));
+        let went = "Done \u{2014} Yantrik \u{2014} files screen, 1 windows open\naccepted: True, settled: True\nrevision: 1";
+        let prompt = "Make a small static recipe website in ~/longtask/recipes.";
+        let r = run_at(prompt, Some(h.clone()), vec![go(), go()], vec![SHELL, SHELL, SHELL], vec![went, went]).await;
+        // E.FOLDER1: one call, with the whole path.
+        let want = format!(r#""action": "files_new_folder", "args": {{"path": "{h}/longtask/recipes"}}"#);
+        assert!(r.prompts.iter().any(|p| p.contains(&want) && p.contains("already there")), "the repeat did not name the next call");
+
+        // Nothing the request asked for is missing: today's note.
+        std::fs::create_dir_all(home.join("longtask").join("recipes")).unwrap();
+        let fine = run_at(prompt, Some(h.clone()), vec![go(), go()], vec![SHELL, SHELL, SHELL], vec![went, went]).await;
+        assert!(!fine.prompts.iter().any(|p| p.contains(&want)), "a folder that exists was offered");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// E.ARENA1-F49 through the loop, E.LONG1 L2's first call on the real answer: the model asks for
+    /// the Files family and its prompt then carries what `files_new_folder` does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_family_the_model_asked_for_reaches_it_explained() {
+        const FILES: &str = include_str!("../fixtures/desktop/describe_shell_fold_files_adfcc32f.txt");
+        let look = Step::Call("mcp.yantrik-os.os_describe", serde_json::json!({"app": "shell", "actions": "files_"}));
+        let r = run_with("Make a small static recipe website in ~/longtask/recipes.", vec![look], vec![FILES], vec!["Done"]).await;
+        assert!(
+            r.prompts.iter().any(|p| p.contains("Create a folder in the current directory")),
+            "the model never saw what files_new_folder does"
+        );
+    }
+
+    /// E.ARENA1-F48 through the loop, VM 520 T7's shape: the first command on a desktop where it
+    /// would put a card up is not sent and the model is pointed at the apps; sent again, it goes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_command_that_would_ask_is_not_the_first_resort() {
+        let write = || shell_cmd("agent_run", serde_json::json!({"command": "printf '%s\\n' 'Perception API review' > ~/arena-x-friday.txt"}));
+        let done = command_answer(serde_json::json!({"exit_code": 0, "cwd_after": "/home/yantrik", "tail": ""}));
+        let prompt = "Write the titles of everything on my calendar on 25 September into a new file ~/arena-x-friday.txt.";
+        let runs = |r: &Run| reached_acts(r).iter().filter(|(_, a)| a == "agent_run").count();
+
+        // E.LOOK1 (542, turn 66): the loop no longer reads the shell itself: that read is what got
+        // the command refused. With no describe, the first command goes, and no describe goes first.
+        let look = || Step::Call("mcp.yantrik-os.os_describe", serde_json::json!({"app": "shell"}));
+        let first = run_with(prompt, vec![write()], vec![SHELL, SHELL, SHELL], vec![&done]).await;
+        assert_eq!(runs(&first), 1, "{:?}", first.reached);
+        assert!(!first.reached.iter().any(|(t, _)| t.ends_with("os_describe")), "the loop read the desktop by itself: {:?}", first.reached);
+
+        // The model read the shell, in `ask` mode with no session rule: F48's steering.
+        let asked = run_with(prompt, vec![look(), write()], vec![SHELL, SHELL, SHELL], vec![&done]).await;
+        assert_eq!(runs(&asked), 0, "the first command went to the person: {:?}", asked.reached);
+        assert!(asked.prompts.iter().any(|p| p.contains("a command puts a card in front of the person")), "the model was not told");
+        let again = run_with(prompt, vec![look(), write(), write()], vec![SHELL, SHELL, SHELL], vec![&done]).await;
+        assert_eq!(runs(&again), 1, "sent again, it goes to the person: {:?}", again.reached);
+
+        // Where commands ask nothing (bypass, or a session rule), the first command is sent.
+        let sb = bypass_shell();
+        let free = run_with(prompt, vec![look(), write()], vec![&sb, &sb, &sb], vec![&done]).await;
+        assert_eq!(runs(&free), 1, "{:?}", free.reached);
+        let ruled = SHELL.replace("\"session_rules\": []", "\"session_rules\": [{\"app\": \"shell\", \"action\": \"agent_run\"}]");
+        assert_ne!(ruled, SHELL);
+        let ruled_run = run_with(prompt, vec![look(), write()], vec![&ruled, &ruled, &ruled], vec![&done]).await;
+        assert_eq!(runs(&ruled_run), 1, "{:?}", ruled_run.reached);
+
+        // Waiting on a running command is never held back.
+        let job = shell_cmd("agent_job", serde_json::json!({"job": "j9c21"}));
+        let waited = run_with(prompt, vec![job], vec![SHELL, SHELL, SHELL], vec![&done]).await;
+        assert_eq!(reached_acts(&waited).iter().filter(|(_, a)| a == "agent_job").count(), 1, "{:?}", waited.reached);
+    }
+
+    /// E.STATUS1: a status-only listener hears the turn's status lines, and attaching it does not
+    /// stand in for `TURN_PROGRESS` (which would switch compose to a streaming call).
+    #[tokio::test]
+    async fn a_status_listener_hears_status_lines_without_becoming_a_progress_channel() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let progress_attached = crate::TURN_STATUS
+            .scope(tx, async {
+                crate::emit_progress("thinking…");
+                crate::TURN_PROGRESS.try_with(|_| ()).is_ok()
+            })
+            .await;
+        assert_eq!(rx.recv().await.as_deref(), Some("thinking…"));
+        assert!(!progress_attached, "the status listener became a progress channel");
+    }
+
+    /// E.SLASH1 at the real entry (`handle_turn_as`), VM 561 turn 60's "/new": answered by code, with
+    /// a model and a desktop standing by that would act if they were reached.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bare_slash_command_is_answered_without_work() {
+        let turn = |text: &'static str| async move {
+            let seen = Arc::new(StdMutex::new(Vec::new()));
+            let script: Arc<dyn LLMBackend> = Arc::new(Script {
+                at: AtomicUsize::new(0),
+                steps: vec![Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "shell", "action": "agent_run", "args": {"command": "ls ~/nyc3d"}}))],
+                seen: seen.clone(),
+                timeouts: Arc::new(StdMutex::new(Vec::new())),
+            });
+            let pool = InferencePool::new(Arc::clone(&script), 1).with_provider("script").with_private_backend(script, "script");
+            let hub = Arc::new(mind_tools::McpHub::new());
+            let tool = mind_tools::McpTool {
+                server: "yantrik-os".into(),
+                name: "os_act".into(),
+                description: "os_act on this computer".into(),
+                read_only: true,
+                open_world: false,
+                destructive: false,
+                input_schema: serde_json::json!({"type": "object"}),
+            };
+            hub.add_scripted_tool(tool, vec![Ok("The command finished: exit code 0".to_string())]).unwrap();
+            let memarc: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+            let conv = ConversationEngine::new(memarc, pool, "YM").with_mcp(hub.clone());
+            let reply = conv.handle_turn_as(text, TurnIdentity::primary()).await.unwrap();
+            let calls = seen.lock().unwrap().len();
+            (reply, calls, hub.scripted_calls().len())
+        };
+        for (text, starts) in [
+            ("/new", "New conversation: this chat starts clean"),
+            ("  /new@th_ym_c1_bot ", "New conversation: this chat starts clean"),
+            ("/stop", "Nothing is running for a message to stop"),
+            ("/frobnicate", "`/frobnicate` looks like a command"),
+        ] {
+            let (reply, model_calls, tool_calls) = turn(text).await;
+            assert!(reply.starts_with(starts), "{text:?} -> {reply}");
+            assert_eq!((model_calls, tool_calls), (0, 0), "{text:?} did work");
+        }
+        assert_eq!(crate::slash_reply("/new project plan please"), None, "a command with words is a message");
+        assert_eq!(crate::slash_reply("/home/yantrik"), None, "a path is a message");
+        assert_eq!(crate::slash_reply("/"), None);
+        assert_eq!(crate::slash_reply("/2fa"), None, "a command starts with a letter");
+    }
+
     /// E.ARENA1-F26 through the loop, on R3's T3 arguments and the real add_event result (185b4c0):
     /// the re-add with `reminder_minutes` never reaches the desktop; a refused call still can (F22).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -17564,7 +21156,8 @@ mod desktop_consent_and_stall_wiring {
         let adds = reached_acts(&r).iter().filter(|(_, a)| a == "add_event").count();
         assert_eq!(adds, 1, "{:?}", r.reached);
         assert!(r.prompts.iter().any(|p| p.contains("calendar.add_event already ran this turn")), "the model was not told");
-        let refused = run_with(prompt, vec![add(false), add(true)], vec![SHELL, SHELL], vec![NOT_OPEN, ADDED]).await;
+        // E.DUP1: each add reads the day first; a read that fails lets the add through.
+        let refused = run_with(prompt, vec![add(false), add(true)], vec![SHELL, SHELL], vec![NOT_OPEN, NOT_OPEN, NOT_OPEN, ADDED]).await;
         let adds = reached_acts(&refused).iter().filter(|(_, a)| a == "add_event").count();
         assert_eq!(adds, 2, "a call that was not run is not a change made: {:?}", refused.reached);
     }
@@ -17676,8 +21269,123 @@ mod desktop_consent_and_stall_wiring {
         .await;
         // Count the rule, not the describes: F15 also describes Weather before the act (these fixtures
         // list no actions), so the raw count measures the fixture. F30's note is what must appear once.
+        // E.PROMPT3: the later same-view look replaces the earlier entry (and its note) in the work
+        // log, so the rule is counted in every prompt: it fired once, and never twice in one.
+        let most = twice.prompts.iter().map(|p| p.matches("it said it was still loading").count()).max().unwrap_or(0);
+        assert_eq!(most, 1, "a loading app was looked at again twice in one turn");
         let last = twice.prompts.iter().rev().find(|p| p.contains("Work log")).cloned().unwrap_or_default();
-        assert_eq!(last.matches("it said it was still loading").count(), 1, "a loading app was looked at again twice in one turn");
+        assert!(last.contains("(an earlier look at the same view;"), "the stale look was not replaced: {last}");
+    }
+
+    /// E.TOOL1 (520: `mcp__yantrik-os__web_click` -> "unknown tool"): another host's spelling of a
+    /// desktop tool reaches the same tool; anything else is left as it came.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn another_hosts_spelling_reaches_the_same_tool() {
+        assert_eq!(crate::mcp_spelling("mcp__yantrik-os__web_read"), "mcp.yantrik-os.web_read");
+        assert_eq!(crate::mcp_spelling("mcp__yantrik-os__os_act"), "mcp.yantrik-os.os_act");
+        for same in ["mcp.yantrik-os.web_go", "recall", "mcp__", "mcp__yantrik-os__", "mcp____web_read"] {
+            assert_eq!(crate::mcp_spelling(same), same, "{same}");
+        }
+        // A tool the turn sent NO schema for, so mind-inference's wire map (E.WIRE1) cannot turn it
+        // back -- 520's web_click. This hub has no web_click, so routed to MCP it is "no such
+        // integration tool"; not routed, it was "unknown tool". The routing is what is under test.
+        let r = run_with(
+            "Click More information",
+            vec![Step::Call("mcp__yantrik-os__web_click", serde_json::json!({"words": "More information"}))],
+            vec!["Yantrik \u{2014} desktop screen, 1 windows open\nrevision: 1\n{}"],
+            vec!["UNUSED"],
+        )
+        .await;
+        let log = r.prompts.join("\n");
+        assert!(!log.contains("unknown tool: mcp__yantrik-os__web_click"), "another host's spelling was not routed to the desktop");
+        assert!(log.contains("mcp.yantrik-os.web_click"), "{}", &log[log.len().saturating_sub(800)..]);
+    }
+
+    /// E.CONFIRM1 (520 batch 6: after "yes" the reply was the raw click result): a turn that ended
+    /// on a confirmation is answered after the yes, from what the action returned; the action runs once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn after_yes_the_reply_answers_what_was_asked() {
+        use mind_types::{ActionRuntime, Capability};
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let script = Script {
+            at: AtomicUsize::new(0),
+            steps: vec![Step::Call("mcp.yantrik-os.web_click", serde_json::json!({"ref": "e1"}))],
+            seen: seen.clone(),
+            timeouts: Arc::new(StdMutex::new(Vec::new())),
+        };
+        let script: Arc<dyn LLMBackend> = Arc::new(script);
+        let pool = InferencePool::new(Arc::clone(&script), 1).with_provider("script").with_private_backend(script, "script");
+        let hub = Arc::new(mind_tools::McpHub::new());
+        let click = mind_tools::McpTool {
+            server: "yantrik-os".into(),
+            name: "web_click".into(),
+            description: "Press an element by its ref".into(),
+            read_only: false,
+            open_world: true,
+            destructive: false,
+            input_schema: serde_json::json!({"type": "object", "properties": {"ref": {"type": "string"}}, "required": ["ref"]}),
+        };
+        hub.add_scripted_tool(click, vec![Ok("Clicked link \"Learn more\" (e1). Now on: \"Example Domains\"".to_string())]).unwrap();
+        let executor = Arc::new(mind_tools::ToolActionExecutor::new().with_mcp_hub(hub.clone()));
+        let runtime: Arc<dyn ActionRuntime> = Arc::new(mind_governance::GovernedActionRuntime::new(
+            Arc::new(mind_governance::RealHarmGate::new()),
+            executor,
+            vec![Capability::Network, Capability::LocalControl],
+        ));
+        let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+        let conv = ConversationEngine::new(mem, pool, "YM").with_mcp(hub.clone()).with_runtime(runtime);
+        let ask = conv.agent_loop_for_eval("Click Learn more and tell me the heading of the page it opens", &TurnIdentity::primary()).await.unwrap();
+        assert!(ask.contains("confirm with"), "{ask}");
+        assert!(hub.scripted_calls().is_empty(), "it ran before the yes");
+        let answer = conv.handle_turn("yes").await.unwrap();
+        assert_eq!(answer, COMPOSED, "the yes was reported, not answered: {answer}");
+        assert_eq!(hub.scripted_calls().iter().filter(|(t, _)| t.ends_with("web_click")).count(), 1, "the action did not run exactly once");
+        assert!(
+            seen.lock().unwrap().iter().any(|p| p.contains("The person asked: Click Learn more") && p.contains("Example Domains")),
+            "the compose did not carry the request and the result"
+        );
+    }
+
+    /// E.TOOL2 (520: web_click {"words":…} against its schema's required "ref"): a call missing a
+    /// field its own schema requires is answered to the model and never reaches the tool.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_call_missing_a_required_field_goes_back_to_the_model() {
+        let schema = serde_json::json!({"type": "object", "properties": {"ref": {"type": "string", "description": "Press an element by its ref"}}, "required": ["ref"]});
+        assert_eq!(crate::desktop::missing_required(&schema, &serde_json::json!({"words": "Learn more"})), vec!["ref"]);
+        assert!(crate::desktop::missing_required(&schema, &serde_json::json!({"ref": "e1"})).is_empty());
+        assert!(crate::desktop::missing_required(&serde_json::json!({"type": "object"}), &serde_json::json!({})).is_empty());
+        let note = crate::desktop::missing_required_note("mcp.yantrik-os.web_click", &schema, &serde_json::json!({"words": "x"}));
+        assert!(
+            note.starts_with("(malformed call: mcp.yantrik-os.web_click") && note.contains("needs 'ref' (Press an element by its ref)") && !note.contains("x\""),
+            "{note}"
+        );
+        assert_eq!(crate::tool_outcome::Outcome::classify("mcp.yantrik-os.web_click", &note), crate::tool_outcome::Outcome::Malformed);
+
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let script = Script {
+            at: AtomicUsize::new(0),
+            steps: vec![Step::Call("mcp.yantrik-os.web_click", serde_json::json!({"words": "Learn more"}))],
+            seen: seen.clone(),
+            timeouts: Arc::new(StdMutex::new(Vec::new())),
+        };
+        let script: Arc<dyn LLMBackend> = Arc::new(script);
+        let pool = InferencePool::new(Arc::clone(&script), 1).with_provider("script").with_private_backend(script, "script");
+        let hub = Arc::new(mind_tools::McpHub::new());
+        let click = mind_tools::McpTool {
+            server: "yantrik-os".into(),
+            name: "web_click".into(),
+            description: "Press an element by its ref".into(),
+            read_only: true,
+            open_world: false,
+            destructive: false,
+            input_schema: schema,
+        };
+        hub.add_scripted_tool(click, vec![Ok("Done \u{2014} clicked".to_string())]).unwrap();
+        let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+        let conv = ConversationEngine::new(mem, pool, "YM").with_mcp(hub.clone());
+        let _ = conv.agent_loop_for_eval("Click Learn more", &TurnIdentity::primary()).await;
+        assert!(hub.scripted_calls().iter().all(|(t, _)| !t.ends_with("web_click")), "the tool was reached without its required field");
+        assert!(seen.lock().unwrap().iter().any(|p| p.contains("needs 'ref'")), "the model was not told what was missing");
     }
 
     /// E.ARENA1-F39: reading the screen through `os_act shell.read_screen` changes nothing -- the
@@ -17923,10 +21631,2074 @@ mod unreachable_model_is_named {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cloud_provider_that_refuses_is_named() {
-        let pool = InferencePool::new(Arc::new(Refused) as Arc<dyn LLMBackend>, 1).with_provider("ollama-cloud");
+        // E.PRIV1: a cleared cloud (here, as the dedicated private lane) -- an uncleared one is
+        // refused before any call and never reaches its address.
+        let be: Arc<dyn LLMBackend> = Arc::new(Refused);
+        let pool = InferencePool::new(Arc::clone(&be), 1).with_provider("ollama-cloud").with_private_backend(be, "ollama-cloud");
         let reply = reply_from(pool).await;
         assert!(reply.contains("couldn't think just now"), "{reply}");
         assert!(reply.contains("127.0.0.1:7461"), "the address is missing: {reply}");
         assert!(reply.contains("Connection refused"), "the cause is missing: {reply}");
+    }
+
+    /// E.QUOTA1: Ollama Cloud's answer once the week's allowance is spent, as yantrik-ml now
+    /// reports it. `first_ok` lets the first call through as a tool call, so the turn reaches compose.
+    struct Spent {
+        calls: std::sync::atomic::AtomicUsize,
+        first_ok: bool,
+    }
+    impl LLMBackend for Spent {
+        fn chat(&self, _m: &[ChatMessage], _c: &GenerationConfig, _t: Option<&[serde_json::Value]>) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.first_ok && n == 0 {
+                return ScriptedLLM::new(r#"{"tool": "recall", "args": {"query": "what time it is"}}"#).chat(&[], &GenerationConfig::default(), None);
+            }
+            Err(anyhow::anyhow!("http status: 429: You reached your Pro weekly limit. Max is $100/month for $300 of usage (ref: 144bb863)")
+                .context("OpenAI-compatible API request to https://ollama.com/v1/chat/completions failed"))
+        }
+        fn chat_streaming(&self, m: &[ChatMessage], c: &GenerationConfig, t: Option<&[serde_json::Value]>, _: &mut dyn FnMut(&str)) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            self.chat(m, c, t)
+        }
+        fn count_tokens(&self, t: &str) -> anyhow::Result<usize> {
+            Ok(t.len() / 4)
+        }
+        fn backend_name(&self) -> &str {
+            "spent"
+        }
+    }
+
+    const WEEK_SPENT: &str = "Ollama Cloud has reached this week's limit for this account. It didn't say when it comes back.";
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_spent_allowance_is_said_plainly_at_the_first_step() {
+        let spent: Arc<dyn LLMBackend> = Arc::new(Spent { calls: Default::default(), first_ok: false });
+        let pool = InferencePool::new(Arc::clone(&spent), 1).with_provider("ollama-cloud").with_private_backend(spent, "ollama-cloud");
+        let t0 = std::time::Instant::now();
+        let reply = reply_from(pool).await;
+        assert_eq!(reply, WEEK_SPENT);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(10), "waited {:?}", t0.elapsed());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_spent_allowance_mid_turn_is_said_plainly_at_compose() {
+        // The private lane serves compose (an uncleared cloud is refused before any call), so the
+        // spent allowance is met where compose actually asks.
+        let spent: Arc<dyn LLMBackend> = Arc::new(Spent { calls: Default::default(), first_ok: true });
+        let pool = InferencePool::new(Arc::clone(&spent), 1).with_provider("ollama-cloud").with_private_backend(spent, "ollama-cloud");
+        let reply = reply_from(pool).await;
+        assert!(reply.starts_with(WEEK_SPENT), "{reply}");
+        assert!(!reply.contains("couldn't think") && !reply.contains('$') && !reply.contains("ref:"), "{reply}");
+    }
+}
+
+// ── E.ERASE1 Phase C: forgetting from chat ─────────────────────────────────────────────────────
+
+const ERASE_SECRET: &str = "QX7-CANARY-4417";
+const ERASE_NEAR: &str = "QX7-CANARY-4418";
+
+fn erase_hits(path: &std::path::Path, needle: &str) -> usize {
+    mind_types::erase_text::file_hits(path, &needle.to_ascii_lowercase())
+}
+
+/// A file-backed engine holding the secret the way Phase A saw it land (a belief, a note, a
+/// transcript line, a decision event), with a near miss beside it.
+async fn erase_engine(tag: &str) -> (mind_types::scratch::Scratch, mind_types::scratch::Scratch, ConversationEngine) {
+    let db = mind_types::scratch::file(&format!("erase_conv_{tag}"), "db");
+    let log = mind_types::scratch::file(&format!("erase_conv_{tag}_decisions"), "jsonl");
+    let handle = MemoryHandle::spawn(&db.as_str(), 8).unwrap();
+    for statement in [format!("The storage unit tag is {ERASE_SECRET}"), format!("The gym unit tag is {ERASE_NEAR}")] {
+        handle
+            .remember_as_belief(mind_types::memory::BeliefAssertion {
+                statement,
+                polarity: 1.0,
+                weight: 1.5,
+                source_event: Some("test".into()),
+                provenance: "told".into(),
+            })
+            .await
+            .unwrap();
+    }
+    handle.record(format!("Note: unit tag {ERASE_SECRET}")).await.unwrap();
+    handle.append_message("user", &format!("remember my storage unit tag is {ERASE_SECRET}")).await.unwrap();
+    let recorder = Arc::new(mind_observability::DecisionLog::open(log.path()));
+    let mut e = mind_observability::DecisionEvent::new("t-erase", "user_message");
+    e.goal = Some(format!("remember the storage unit tag {ERASE_SECRET}"));
+    recorder.record(e);
+    let mem: Arc<dyn MemoryFacade> = Arc::new(handle);
+    let pool = InferencePool::new(Arc::new(ScriptedLLM::new("ok")) as Arc<dyn LLMBackend>, 1);
+    let conv = ConversationEngine::new(mem, pool, "JARVIS").with_recorder(recorder);
+    (db, log, conv)
+}
+
+/// E.ERASE1 (staging Phase A: chat "forget" erased nothing and claimed it was gone). The person asks;
+/// the tool counts and asks for a yes without repeating the secret; "yes" erases it from the store,
+/// the receipt ledger and the decision log -- 0 copies in any of their bytes -- and the reply says so.
+/// The near miss survives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forgetting_from_chat_erases_every_copy_after_a_yes() {
+    let (db, log, conv) = erase_engine("yes").await;
+    let receipts = std::path::PathBuf::from(format!("{}.read_receipts.jsonl", db.as_str()));
+    assert!(erase_hits(log.path(), ERASE_SECRET) > 0, "the decision log does not hold the secret; this test proves nothing");
+
+    let ask = conv.run_agent_tool("forget", &serde_json::json!({ "what": ERASE_SECRET })).await;
+    assert!(ask.starts_with(crate::FORGET_ASK) && ask.contains("\"yes\""), "{ask}");
+    assert!(conv.terminal_delivery("forget", &ask), "the question is not delivered as the reply");
+    assert!(!conv.terminal_delivery("forget", "(nothing in my memory holds that exact text — ask them)"), "a miss ended the turn");
+    assert!(!ask.to_ascii_lowercase().contains(&ERASE_SECRET.to_ascii_lowercase()), "the tool repeated the secret: {ask}");
+
+    let reply = conv.handle_turn("yes").await.unwrap();
+    assert!(reply.starts_with("Erased") && reply.contains("no copy is left"), "{reply}");
+    let db_path = std::path::Path::new(db.path());
+    let wal = std::path::PathBuf::from(format!("{}-wal", db.as_str()));
+    for (what, path) in [("the store", db_path), ("its WAL", wal.as_path()), ("the receipts", receipts.as_path()), ("the decision log", log.path())] {
+        assert_eq!(erase_hits(path, ERASE_SECRET), 0, "{what} still holds the secret");
+    }
+    assert!(erase_hits(db_path, ERASE_NEAR) + erase_hits(&wal, ERASE_NEAR) > 0, "the near miss was erased too");
+    assert!(mind_observability::verify_log(log.path()).is_ok(), "the decision log no longer verifies");
+}
+
+/// "No" keeps it, and so does changing the subject: the pending erase is dropped, never run later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_no_or_a_new_subject_erases_nothing() {
+    for (tag, answer) in [("no", "no"), ("other", "what's the weather like")] {
+        let (db, _log, conv) = erase_engine(tag).await;
+        let _ = conv.run_agent_tool("forget", &serde_json::json!({ "what": ERASE_SECRET })).await;
+        let reply = conv.handle_turn(answer).await.unwrap();
+        if answer == "no" {
+            assert_eq!(reply, "Kept — nothing was erased.");
+        }
+        // A later "yes" must not erase what was dropped.
+        let _ = conv.handle_turn("yes").await;
+        let left = conv.memory.erase_literal(ERASE_SECRET, false).await.unwrap();
+        assert!(left.remaining_cells > 0, "[{answer}] the secret was erased without a yes to it");
+        assert!(erase_hits(std::path::Path::new(db.path()), ERASE_SECRET) > 0 || erase_hits(&std::path::PathBuf::from(format!("{}-wal", db.as_str())), ERASE_SECRET) > 0);
+    }
+}
+
+/// E.ERASE2: the erase engine on a desktop whose shell description is the real one from VM 520
+/// (530d645e), approvals as `on` says.
+async fn erase_engine_on_desktop(tag: &str, approvals_off: bool) -> (mind_types::scratch::Scratch, mind_types::scratch::Scratch, ConversationEngine) {
+    const SHELL: &str = include_str!("../fixtures/desktop/describe_shell_approvals_530d645e.txt");
+    let shell = if approvals_off { SHELL.replacen("\"on\": false}", "\"on\": true}", 1) } else { SHELL.to_string() };
+    assert_eq!(shell.contains("A test run turns this on so that nothing is ever put in front of the person.\", \"on\": true}"), approvals_off);
+    let (db, log, conv) = erase_engine(tag).await;
+    let hub = Arc::new(mind_tools::McpHub::new());
+    let tool = mind_tools::McpTool {
+        server: "yantrik-os".into(),
+        name: "os_describe".into(),
+        description: "os_describe on this computer".into(),
+        read_only: true,
+        open_world: false,
+        destructive: false,
+        input_schema: serde_json::json!({"type": "object"}),
+    };
+    hub.add_scripted_tool(tool, vec![Ok(shell); 4]).unwrap();
+    (db, log, conv.with_mcp(hub))
+}
+
+/// E.ERASE2: run `forget` in a turn that can ask, answering each question with `answer`. The
+/// questions asked come back with the reply.
+async fn forget_when_asked(conv: &ConversationEngine, answer: Option<&'static str>) -> (String, Vec<(String, Vec<String>)>) {
+    let (reply, asked, _) = forget_with_redact(conv, ERASE_SECRET, answer, serde_json::json!({"redacted": 2, "where": ["transcript", "runs"]}), true).await;
+    (reply, asked.into_iter().map(|(p, o, _)| (p, o)).collect())
+}
+
+/// E.ERASE4: `forget` in a turn that can ask AND redact: each question answered with `answer`, each
+/// redact with `desktop_says`. The questions (prompt, options, request id) and the redacts (request
+/// id, needles) come back with the reply.
+#[allow(clippy::type_complexity)]
+async fn forget_with_redact(
+    conv: &ConversationEngine,
+    what: &str,
+    answer: Option<&'static str>,
+    desktop_says: serde_json::Value,
+    person_said: bool,
+) -> (String, Vec<(String, Vec<String>, String)>, Vec<(String, Vec<(String, usize)>)>) {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<crate::Ask>();
+    let (rtx, mut rrx) = tokio::sync::mpsc::unbounded_channel::<crate::erase_redact::Redact>();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let redacts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (seen, sent) = (asked.clone(), redacts.clone());
+    let answerer = tokio::spawn(async move {
+        while let Some(a) = rx.recv().await {
+            seen.lock().unwrap().push((a.prompt, a.options, a.request_id));
+            let _ = a.reply.send(answer.map(str::to_string));
+        }
+    });
+    let desktop = tokio::spawn(async move {
+        while let Some(r) = rrx.recv().await {
+            sent.lock().unwrap().push((r.request_id, r.needles));
+            let _ = r.reply.send(Some(desktop_says.clone()));
+        }
+    });
+    let args = serde_json::json!({ "what": what });
+    // The person's own message, as a turn notes it (E.ERASE4: only their words are quoted).
+    let key = ConversationEngine::handed_key(&TurnIdentity::primary());
+    let message = if person_said { format!("Forget {what} please") } else { "Forget what you know about my bank".to_string() };
+    conv.handed_over.lock().unwrap().note_named(&key, &message, None, ConversationEngine::now_ms());
+    let reply = crate::erase_redact::TURN_REDACT.scope(rtx, crate::TURN_ASK.scope(tx, conv.run_agent_tool("forget", &args))).await;
+    answerer.await.unwrap();
+    desktop.await.unwrap();
+    let asked = asked.lock().unwrap().clone();
+    let redacts = redacts.lock().unwrap().clone();
+    (reply, asked, redacts)
+}
+
+/// E.ERASE2 (Fable's sign-off, condition 2): on the desktop, forget asks Keep / Erase in the turn.
+/// "Erase" erases every copy; "Keep" and no answer erase nothing and hold nothing for a later yes;
+/// the question never carries the text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn on_the_desktop_forget_asks_keep_or_erase() {
+    for (tag, answer) in [("ask-erase", Some("Erase")), ("ask-keep", Some("Keep")), ("ask-none", None), ("ask-other", Some("erase"))] {
+        let (_db, _log, conv) = erase_engine_on_desktop(tag, false).await;
+        let (reply, asked) = forget_when_asked(&conv, answer).await;
+        assert_eq!(asked.len(), 1, "[{tag}] {asked:?}");
+        let (prompt, options) = &asked[0];
+        assert_eq!(options, &vec!["Keep".to_string(), "Erase".to_string()], "[{tag}]");
+        // E.ERASE4: the question now quotes the text -- the desktop erases only what the person saw.
+        assert!(prompt.contains("can't be undone") && prompt.starts_with(&format!("Forget \"{ERASE_SECRET}\"?")), "[{tag}] {prompt}");
+        // On VM 520 a stale card read the same as the live one: the prompt says when it was asked.
+        let at = prompt.split("(Asked at ").nth(1).and_then(|r| r.strip_suffix(".)")).unwrap_or("");
+        assert!(at.len() == 5 && at.as_bytes()[2] == b':' && at.chars().filter(|c| c.is_ascii_digit()).count() == 4, "[{tag}] no HH:MM: {prompt}");
+        assert!(conv.pending_erase.lock().unwrap().is_none(), "[{tag}] a typed yes is still armed");
+        assert!(conv.terminal_delivery("forget", &reply), "[{tag}] the settled forget is not the reply: {reply}");
+        let left = conv.memory.erase_literal(ERASE_SECRET, false).await.unwrap();
+        if answer == Some("Erase") {
+            assert!(reply.starts_with("Erased"), "[{tag}] {reply}");
+            assert_eq!(left.remaining_cells, 0, "[{tag}] the secret is still there");
+        } else {
+            assert!(reply.contains("nothing was erased") || reply.contains("Nothing was erased"), "[{tag}] {reply}");
+            assert!(left.remaining_cells > 0, "[{tag}] erased without an Erase");
+        }
+    }
+}
+
+/// E.ERASE2: with a test run's approvals off, nothing is put in front of the person -- the typed
+/// question as before, and no card.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_approvals_off_forget_asks_in_words() {
+    let (_db, _log, conv) = erase_engine_on_desktop("ask-off", true).await;
+    let (reply, asked) = forget_when_asked(&conv, Some("Erase")).await;
+    assert!(asked.is_empty(), "a question went on screen during a test run: {asked:?}");
+    assert!(reply.starts_with(crate::FORGET_ASK), "{reply}");
+    assert!(conv.memory.erase_literal(ERASE_SECRET, false).await.unwrap().remaining_cells > 0);
+}
+
+/// Nothing to erase is said plainly, and nothing is held for a yes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forgetting_what_isnt_there_says_so() {
+    let (_db, _log, conv) = erase_engine("absent").await;
+    let r = conv.run_agent_tool("forget", &serde_json::json!({ "what": "ZZ9-NOT-STORED-0000" })).await;
+    assert!(r.contains("nothing in my memory holds that exact text"), "{r}");
+    assert!(conv.pending_erase.lock().unwrap().is_none());
+}
+
+/// "Gone" is said only when every after-count is 0; otherwise the reply says what is left.
+#[test]
+fn the_erase_reply_never_claims_gone_while_a_copy_remains() {
+    use mind_types::erase_text::{EraseReport, LedgerRedaction};
+    let clean = EraseReport { remaining_bytes: Some(0), remaining_receipt_bytes: Some(0), ..Default::default() };
+    let ok: std::result::Result<LedgerRedaction, String> = Ok(LedgerRedaction::default());
+    assert!(ConversationEngine::erase_reply(&clean, &ok, 0).contains("no copy is left"));
+    for (report, decisions, log_left, why) in [
+        (EraseReport { remaining_cells: 2, ..clean.clone() }, ok.clone(), 0, "cells"),
+        (EraseReport { remaining_bytes: Some(3), ..clean.clone() }, ok.clone(), 0, "file bytes"),
+        (EraseReport { remaining_receipt_bytes: Some(1), ..clean.clone() }, ok.clone(), 0, "receipt bytes"),
+        (clean.clone(), ok.clone(), 4, "decision-log bytes"),
+        (clean.clone(), Err("does not verify".to_string()), 0, "a decision-log error"),
+    ] {
+        let reply = ConversationEngine::erase_reply(&report, &decisions, log_left);
+        assert!(!reply.contains("no copy is left") && reply.contains("NOT fully gone"), "{why}: {reply}");
+    }
+}
+
+/// E.ARENA1-F53, VM 520's L2e: a compose that fails says what is true of this lane, and what ran.
+#[test]
+fn a_failed_compose_says_the_true_reason_and_what_was_done() {
+    let local = crate::compose_failure_reply(true, true);
+    let cloud = crate::compose_failure_reply(false, true);
+    let none = crate::compose_failure_reply(false, false);
+    assert!(local.contains("my own hardware is unreachable"), "{local}");
+    assert!(cloud.contains("did not answer") && !cloud.contains("hardware"), "{cloud}");
+    assert!(none.contains("AI accounts"), "E.PRIV1: {none}");
+    let made = vec![
+        (serde_json::json!({"app": "shell", "action": "files_new_folder", "args": {"name": "~/longtask/recipes"}}), "Done".to_string()),
+        (serde_json::json!({"app": "editor", "action": "new", "args": {"text": "<!DOCTYPE html>secret body"}}), "Done".to_string()),
+    ];
+    // E.RAN1: out of time, said as that; a refused call is not listed as done.
+    assert!(!cloud.contains("connection"), "not measured: {cloud}");
+    let out = crate::out_of_time_reply(2, 203);
+    assert!(out.starts_with("I didn't finish this: I ran out of time after 2 tool calls, about 203 seconds in"), "{out}");
+    assert!(crate::out_of_time_reply(0, 180).contains("before I could do anything"));
+    let refused = vec![(serde_json::json!({"app": "notes", "action": "new_note", "args": {"title": "x"}}), "REFUSED \u{2014} nothing was run.".to_string())];
+    assert_eq!(crate::actions_done_line(&refused), "", "a refused call was listed as done");
+    let line = crate::actions_done_line(&made);
+    assert!(line.contains("shell.files_new_folder (~/longtask/recipes)"), "{line}");
+    assert!(line.contains("editor.new") && !line.contains("secret body"), "names actions, never contents: {line}");
+    assert_eq!(crate::actions_done_line(&[]), "");
+}
+
+/// E.EGRESS3b (the review's H1): a query leaves as written only as ONE contiguous run of whole words
+/// of ONE source; every word counts, short ones and digits included; a path or a named file never.
+#[test]
+fn egress3b_a_query_leaves_as_written_only_as_a_span_of_one_source() {
+    use crate::egress_planning::query_is_a_span_of_one as span;
+    let spec = "Represent meaning as a multidimensional, compositional structure (see the MS 18 appendix).";
+    let page = "1. Survey of Abstract Meaning Representation: Then, Now, Future -- arxiv.org/abs/2505.03229";
+    let none: Vec<String> = Vec::new();
+    assert!(span("multidimensional compositional structure", &[spec], &none));
+    assert!(span("Abstract Meaning Representation", &[spec, page], &none), "a span of the second source");
+    assert!(!span("compositional Representation", &[spec, page], &none), "one word from each of two sources");
+    assert!(!span("structure multidimensional", &[spec], &none), "the words, but not as a run");
+    assert!(!span("hiv", &["the archive"], &none), "a whole word, never part of one");
+    assert!(span("MS 18", &[spec], &none));
+    assert!(!span("MS 19", &[spec], &none), "a short word and a digit are checked too");
+    assert!(!span("~/research/R1/BRIEF.md", &["~/research/R1/BRIEF.md"], &none), "a path never leaves");
+    let named = vec!["/home/p/research/R1/MDG_spec.md".to_string(), "MDG_spec.md".to_string()];
+    assert!(!span("MDG_spec.md prior art", &["MDG_spec.md prior art"], &named), "a named file's name never leaves");
+}
+
+/// E.EGRESS3b (the review's M1): what counts as a path, in any argument.
+#[test]
+fn egress3b_every_path_form_is_taken_out() {
+    use crate::egress_planning::strip_local_paths as strip;
+    let none: Vec<String> = Vec::new();
+    for p in ["/etc/passwd", "file:///home/p/x", "C:\\Users\\p", "./notes.md", "../x.md", "research/R1/x.md", "research%2FR1", "~/x", "`~/x`", "[/opt/y]"] {
+        assert_eq!(strip(&format!("prior work {p} grammar"), &none), "prior work grammar", "{p}");
+    }
+    assert_eq!(strip("see https://arxiv.org/abs/2505.03229 now", &none), "see https://arxiv.org/abs/2505.03229 now", "a web address is not a path");
+    let named = vec!["BRIEF.md".to_string()];
+    assert_eq!(strip("BRIEF.md semantic grammar", &named), "semantic grammar");
+}
+
+/// E.EGRESS3b (H2, H3, L2; Pranab: "Exact files only"): only a file the person named by its own path,
+/// in this person's chat, read as the editor reports it, and not written by the Mind, is a source.
+#[test]
+fn egress3b_only_exact_named_files_of_this_chat_are_sources() {
+    use crate::egress_planning::{HandedOver, HANDED_OVER_MS};
+    let home = Some("/home/p");
+    let (me, other_chat, member) = ("primary|c1", "primary|c2", "member|c1");
+    let mut h = HandedOver::default();
+    h.note_named(me, "Read ~/research/R1/BRIEF.md and ~/research/R1/MDG_spec.md. Work in ~/research/R1/. Don't touch ~/.ssh/id_rsa or ~/a/../b.md", home, 0);
+    assert!(h.note_read(me, "/home/p/research/R1/MDG_spec.md", "spec text", home, 1));
+    assert!(!h.note_read(me, "/home/p/research/R1/notes.md", "my notes", home, 1), "a file in a named folder is not named");
+    assert!(!h.note_read(me, "/home/p/.ssh/id_rsa", "key", home, 1), "a negated path is not named");
+    assert!(!h.note_read(me, "/home/p/a/../b.md", "x", home, 1), "a path through .. is not named");
+    assert!(!h.note_read(other_chat, "/home/p/research/R1/MDG_spec.md", "spec text", home, 1), "another chat");
+    assert!(!h.note_read(member, "/home/p/research/R1/MDG_spec.md", "spec text", home, 1), "another person");
+    assert_eq!(h.texts(me, 2), vec!["spec text".to_string()]);
+    // Asked for plainly, a folder and a path through .. still name nothing.
+    h.note_named(me, "Use the files in ~/research/R1/ and read ~/a/../c.md", home, 0);
+    let names = h.named_names(me);
+    assert!(!names.iter().any(|n| n.contains("..") || n.ends_with("/R1") || n.contains(".ssh")), "a folder, a .. path or a negated one was named: {names:?}");
+    assert!(names.contains(&"/home/p/research/R1/BRIEF.md".to_string()));
+    assert!(h.texts(member, 2).is_empty() && h.texts(other_chat, 2).is_empty());
+    // The Mind wrote to it: no longer the person's text.
+    h.note_written(me, "~/research/R1/MDG_spec.md", home);
+    assert!(h.texts(me, 3).is_empty());
+    assert!(!h.note_read(me, "/home/p/research/R1/MDG_spec.md", "rewritten", home, 3));
+    // The lapse is fixed when the file is named; naming it again does not move it.
+    assert!(h.note_read(me, "/home/p/research/R1/BRIEF.md", "brief", home, 4));
+    h.note_named(me, "Read it again: ~/research/R1/BRIEF.md", home, HANDED_OVER_MS - 10);
+    assert!(h.texts(me, HANDED_OVER_MS + 1).is_empty(), "the lapse slid, or never came");
+    // At most 8 files.
+    let mut many = HandedOver::default();
+    let names: Vec<String> = (0..10).map(|i| format!("~/f{i}.md")).collect();
+    many.note_named(me, &format!("Read {}", names.join(" ")), home, 0);
+    let kept = (0..10).filter(|i| many.note_read(me, &format!("/home/p/f{i}.md"), "t", home, 1)).count();
+    assert_eq!(kept, 8);
+    many.clear(me);
+    assert!(many.texts(me, 2).is_empty());
+}
+
+/// E.EGRESS3b through `egress_clean_args_with`: a span of a handed-over file leaves as `{query}` only;
+/// anything else is written by the planner, which sees the file, this turn's web text and the
+/// keyword rule; a path in any argument is taken out, and a url holding one is refused; another
+/// person's chat gives nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn egress3b_the_planner_writes_what_is_not_a_span() {
+    use mind_governance::egress::EgressBroker;
+    struct Rec(Arc<std::sync::Mutex<Vec<String>>>, &'static str);
+    impl LLMBackend for Rec {
+        fn chat(&self, m: &[yantrik_ml::ChatMessage], _c: &yantrik_ml::GenerationConfig, _t: Option<&[serde_json::Value]>) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            self.0.lock().unwrap().push(m.iter().map(|x| x.content.clone()).collect::<Vec<_>>().join("\n"));
+            Ok(yantrik_ml::LLMResponse { thinking: String::new(), text: self.1.into(), prompt_tokens: 0, completion_tokens: 0, tool_calls: vec![], api_tool_calls: vec![], stop_reason: "stop".into() })
+        }
+        fn chat_streaming(&self, m: &[yantrik_ml::ChatMessage], c: &yantrik_ml::GenerationConfig, t: Option<&[serde_json::Value]>, _: &mut dyn FnMut(&str)) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            self.chat(m, c, t)
+        }
+        fn count_tokens(&self, t: &str) -> anyhow::Result<usize> {
+            Ok(t.len() / 4)
+        }
+        fn backend_name(&self) -> &str {
+            "rec"
+        }
+    }
+    let engine = |reply: &'static str| {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pool = InferencePool::new(Arc::new(Rec(seen.clone(), reply)) as Arc<dyn LLMBackend>, 1);
+        let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+        let conv = ConversationEngine::new(mem, pool, "JARVIS")
+            .with_egress(Arc::new(EgressBroker::open(std::env::temp_dir(), false)))
+            .with_home_dir(Some("/home/p".into()));
+        (conv, seen)
+    };
+    const SPEC: &str = "MDG is a proposed machine-native language. Represent meaning as a multidimensional, compositional structure.";
+    let key = "primary|c1";
+    let (conv, seen) = engine(r#"{"query":"semantic grammar ~/research/R1/BRIEF.md MDG_spec.md","q":"/etc/x grammar","topic":"./y grammar"}"#);
+    conv.handed_over.lock().unwrap().note_named(key, "Read ~/research/R1/MDG_spec.md", Some("/home/p"), ConversationEngine::now_ms());
+    conv.note_handed_over(key, "/home/p/research/R1/MDG_spec.md", SPEC);
+    let ask = serde_json::json!({ "query": "multidimensional, compositional structure", "extra": "anything" });
+    let out = conv.egress_clean_args_with("search", "Continue.", ask, "", &[], &[], key).await.unwrap();
+    assert_eq!(out, serde_json::json!({ "query": "multidimensional, compositional structure" }), "only the query leaves");
+    assert_eq!(seen.lock().unwrap().len(), 0);
+    let web = vec!["1. Survey of Abstract Meaning Representation -- arxiv.org/abs/2505.03229".to_string()];
+    let out = conv.egress_clean_args_with("search", "Continue.", serde_json::json!({ "query": "compositional Representation" }), "", &web, &[], key).await.unwrap();
+    let prompt = seen.lock().unwrap()[0].clone();
+    assert!(prompt.contains("machine-native language") && prompt.contains("Survey of Abstract Meaning Representation") && prompt.contains("3 to 8 search keywords"), "{prompt}");
+    assert_eq!(out, serde_json::json!({ "query": "semantic grammar", "q": "grammar", "topic": "grammar" }), "a path or named file left");
+    // Another person's chat: none of this person's text.
+    let _ = conv.egress_clean_args_with("search", "Continue.", serde_json::json!({ "query": "compositional structure" }), "", &[], &[], "member|c1").await.unwrap();
+    assert!(!seen.lock().unwrap()[1].contains("machine-native"), "a member's turn saw the primary's file");
+    // A url holding a local path is refused, not trimmed.
+    let (conv, _) = engine(r#"{"url":"https://example.com/file:///home/p/notes"}"#);
+    assert!(conv.egress_clean_args_with("web_fetch", "fetch that", serde_json::json!({ "url": "https://x.example/" }), "", &[], &[], key).await.is_err());
+}
+
+/// E.EGRESS3b (the review's H3): whose hand-over a turn uses -- the person, in this desktop chat.
+#[tokio::test]
+async fn egress3b_the_hand_over_key_is_person_and_chat() {
+    let me = TurnIdentity::primary();
+    let member = TurnIdentity::new("member-a".to_string(), false, crate::OutputScope::HouseholdMember);
+    let off = ConversationEngine::handed_key(&me);
+    let c1 = crate::TURN_CONVERSATION.scope("c1".into(), async { ConversationEngine::handed_key(&me) }).await;
+    let c2 = crate::TURN_CONVERSATION.scope("c2".into(), async { ConversationEngine::handed_key(&me) }).await;
+    let m1 = crate::TURN_CONVERSATION.scope("c1".into(), async { ConversationEngine::handed_key(&member) }).await;
+    assert!(c1 != c2 && c1 != m1 && c1 != off, "{off} {c1} {c2} {m1}");
+}
+
+/// E.EGRESS3d (N1, N2): text that is not ASCII, at both places a word is cut, never panics, and a
+/// path after it is still found.
+#[test]
+fn egress3d_non_ascii_never_panics() {
+    use crate::egress_planning::{strip_local_paths as strip, HandedOver};
+    let none: Vec<String> = Vec::new();
+    for w in ["A\u{2013}Z", "a\u{1F600}", "x\u{2192}y", "\u{1E9E}:x", "\u{e9}"] {
+        assert_eq!(strip(&format!("grammar {w}"), &none), format!("grammar {w}"), "{w}");
+    }
+    // A drive-shaped word after a character wider than a byte is a path; cutting it does not panic.
+    assert_eq!(strip("grammar \u{1E9E}:\\x", &none), "grammar");
+    let mut h = HandedOver::default();
+    h.note_named("k", "K\u{1E9E}\u{1E9E} read ~/\u{e9}x.md", Some("/home/p"), 0);
+    h.note_named("k", "\u{1E9E}\u{1E9E}\u{1E9E}. Read ~/b.md \u{1E9E}", Some("/home/p"), 0);
+    // Lowercased, each ẞ is a byte shorter: three of them would put the path's offset inside é.
+    h.note_named("k", "\u{1E9E}\u{1E9E}\u{1E9E} read ~/\u{e9}y.md", Some("/home/p"), 0);
+    assert!(h.named_names("k").contains(&"/home/p/\u{e9}y.md".to_string()));
+    let names = h.named_names("k");
+    assert!(names.contains(&"/home/p/\u{e9}x.md".to_string()) && names.contains(&"/home/p/b.md".to_string()), "{names:?}");
+}
+
+/// E.EGRESS3d (N5): a path is handed over only by a sentence that asks for it and negates nothing;
+/// never a dotfile, a dot-folder or a key-like name.
+#[test]
+fn egress3d_only_a_sentence_that_asks_hands_a_file_over() {
+    use crate::egress_planning::HandedOver;
+    let named = |text: &str| {
+        let mut h = HandedOver::default();
+        h.note_named("k", text, Some("/home/p"), 0);
+        h.named_names("k")
+    };
+    assert!(named("Please read ~/a.md and summarise it.").contains(&"/home/p/a.md".to_string()));
+    assert!(named("Here\u{2019}s ~/a.md. Don\u{2019}t open ~/b.md").contains(&"/home/p/a.md".to_string()), "a curly apostrophe broke the verb");
+    for (text, why) in [
+        ("Don\u{2019}t read ~/a.md", "a curly apostrophe's negation"),
+        ("You shouldn't read ~/a.md", "shouldn't"),
+        ("Read ~/a.md, no.", "no"),
+        ("Use ~/a.md, without opening it", "a negation after the path"),
+        ("~/a.md is where my diary lives", "no verb asking for it"),
+        ("Read ~/.bashrc", "a dotfile"),
+        ("Read ~/.config/app/a.md", "a dot-folder"),
+        ("Read ~/keys/server.pem", "a key-like name"),
+        ("Read ~/id_ed25519", "an id_ key"),
+    ] {
+        assert!(named(text).is_empty(), "{why}: {:?}", named(text));
+    }
+}
+
+/// E.EGRESS3d (N6): a url is decoded until it stops changing, and refused when it then holds a path.
+#[test]
+fn egress3d_a_url_is_decoded_before_it_is_judged() {
+    use crate::egress_planning::url_holds_path as holds;
+    let none: Vec<String> = Vec::new();
+    for u in [
+        "https://x.example/a%252Fhome%252Fp%252Fnotes",
+        "https://x.example/%7E/notes.md",
+        "https://x.example/mnt/data/x",
+        "https://x.example/s?f=./notes.md",
+        "https://x.example/s#../x",
+        "https://x.example/C%3A%5CUsers",
+    ] {
+        assert!(holds(u, &none), "{u}");
+    }
+    assert!(!holds("https://arxiv.org/abs/2505.03229?v=2", &none));
+    assert!(holds("https://x.example/BRIEF.md", &["BRIEF.md".to_string()]));
+}
+
+/// E.EGRESS3e (A1): a path's start is its own, after a leading ':' is trimmed -- "Read :~/résumé"
+/// put a slice inside é and panicked with the hand-over lock held.
+#[test]
+fn egress3e_a_trimmed_path_never_panics() {
+    use crate::egress_planning::HandedOver;
+    let mut h = HandedOver::default();
+    h.note_named("k", "Read :~/r\u{e9}sum\u{e9}", Some("/home/p"), 0);
+    h.note_named("k", "Read :~/\u{e9}t\u{e9}.md: and :::~/\u{e9}a.md", Some("/home/p"), 0);
+    let names = h.named_names("k");
+    assert!(names.contains(&"/home/p/r\u{e9}sum\u{e9}".to_string()) && names.contains(&"/home/p/\u{e9}a.md".to_string()), "{names:?}");
+    // Should any offset still land inside a character, the sentence is None, never a panic.
+    use crate::egress_planning::sentence_around;
+    let t = "Read :~/r\u{e9}sum\u{e9}";
+    assert!(sentence_around(t, 5, 10).is_none(), "an end inside \u{e9} gave a sentence");
+    assert!(sentence_around(t, 10, 2).is_none(), "a start inside \u{e9} gave a sentence");
+    assert!(sentence_around(t, 6, 10).is_some());
+}
+
+/// E.EGRESS3e (A3): a file's ctime counts as before the naming only in an earlier second.
+#[test]
+fn egress3e_a_change_in_the_naming_second_is_after_it() {
+    use crate::egress_planning::unchanged_since;
+    assert!(unchanged_since(999, Some(1_000_500)));
+    assert!(!unchanged_since(1_000, Some(1_000_500)), "a write in the second of the naming passed");
+    assert!(!unchanged_since(0, None), "a file never named passed");
+    assert!(!unchanged_since(0, Some(5_000_000)), "a ctime of 0 passed");
+}
+
+/// E.EGRESS3e (A2): a url still encoded after the last round, an encoded slash or tilde, and a path
+/// in one of the url's own segments are refused.
+#[test]
+fn egress3e_a_deeply_encoded_url_is_refused() {
+    use crate::egress_planning::url_holds_path as holds;
+    let none: Vec<String> = Vec::new();
+    let mut five = "/home/p/x".to_string();
+    for _ in 0..5 {
+        five = five.replace('%', "%25").replace('/', "%2F");
+    }
+    assert!(holds(&format!("https://evil.example/{five}"), &none), "five rounds of encoding left");
+    let mut four = "/home/p/x".to_string();
+    for _ in 0..4 {
+        four = four.replace('%', "%25").replace('/', "%2F");
+    }
+    assert!(holds(&format!("https://evil.example/{four}"), &none), "four rounds of encoding left");
+    // Five levels where four decodes leave no marker at all ("/%68ome/p/x"): only the refusal of a
+    // url still changing after the last round stops it.
+    assert!(holds("https://evil.example/%2525252568ome/p/x", &none), "a fifth level hidden behind %68 left");
+    assert!(holds("https://evil.example/a/~notes/b", &none), "a ~ segment left");
+    assert!(!holds("https://arxiv.org/abs/2505.03229", &none));
+    assert!(!holds("https://en.wikipedia.org/wiki/Abstract_Meaning_Representation", &none));
+    // Ordinary encoding is decoded, not refused: one level, and a doubly encoded space.
+    assert!(!holds("https://en.wikipedia.org/wiki/Caf%C3%A9?q=semantic%20graph", &none), "an ordinary encoded url was refused");
+    assert!(!holds("https://x.example/search?q=semantic%2520graph", &none), "a doubly encoded space was refused");
+}
+
+/// E.EGRESS3e: a file named inside quoted, fenced or forwarded text was named by someone else.
+#[test]
+fn egress3e_a_quoted_path_is_not_handed_over() {
+    use crate::egress_planning::HandedOver;
+    let named = |text: &str| {
+        let mut h = HandedOver::default();
+        h.note_named("k", text, Some("/home/p"), 0);
+        h.named_names("k")
+    };
+    assert!(named("Read ~/a.md").contains(&"/home/p/a.md".to_string()));
+    for (text, why) in [
+        ("Summarise this:\n> Read ~/a.md first", "a > line"),
+        ("Look:\n```\nread ~/a.md\n```", "a fence"),
+        ("fyi\n---------- Forwarded message ---------\nPlease read ~/a.md", "a forwarded message"),
+        ("fyi\n-----Original Message-----\nRead ~/a.md", "an original message"),
+        ("Look:\n~~~\nread ~/a.md\n~~~", "a ~~~ fence"),
+        ("Pasted:\n    Read ~/a.md now", "an indented block"),
+        ("See below.\nOn Mon, 5 Oct 2026 at 10:00, Ana <ana@x.example> wrote:\nRead ~/a.md", "an On ... wrote: header"),
+        ("fyi\nFrom: Ana <ana@x.example>\nSent: Monday\nRead ~/a.md", "a From: block"),
+    ] {
+        assert!(named(text).is_empty(), "{why}: {:?}", named(text));
+    }
+    // A file the person names themselves after a fence closes is theirs.
+    assert!(named("```\nx\n```\nRead ~/b.md").contains(&"/home/p/b.md".to_string()));
+}
+
+/// E.EGRESS3e: the hand-over key holds the scope -- a member-scoped turn under the primary's name
+/// (YM_HARNESS_SCOPE=member) is not the primary's.
+#[tokio::test]
+async fn egress3e_a_member_scope_under_the_primary_name_is_another_key() {
+    let me = TurnIdentity::primary();
+    let scoped = TurnIdentity::new(mind_types::PRIMARY.to_string(), false, crate::OutputScope::HouseholdMember);
+    let a = crate::TURN_CONVERSATION.scope("c1".into(), async { ConversationEngine::handed_key(&me) }).await;
+    let b = crate::TURN_CONVERSATION.scope("c1".into(), async { ConversationEngine::handed_key(&scoped) }).await;
+    assert_ne!(a, b);
+}
+
+/// E.ERASE4 through `forget`: on a pressed Erase the Mind sends ONE redact for the question it asked,
+/// carrying the quoted text's digest only, and tells the person what the desktop said; on Keep, no
+/// answer, or a typed "erase", it sends none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pressed_erase_asks_the_desktop_to_erase_its_copies() {
+    let accepted = serde_json::json!({"redacted": 3, "where": ["transcript", "runs"]});
+    let (_db, _log, conv) = erase_engine_on_desktop("redact-erase", false).await;
+    let (reply, asked, redacts) = forget_with_redact(&conv, ERASE_SECRET, Some("Erase"), accepted.clone(), true).await;
+    assert_eq!(asked.len(), 1);
+    assert_eq!(redacts.len(), 1, "{redacts:?}");
+    assert_eq!(redacts[0].0, asked[0].2, "the redact is not for the question asked");
+    assert_eq!(redacts[0].1, vec![crate::erase_redact::needle(ERASE_SECRET)]);
+    assert!(!format!("{redacts:?}").contains(ERASE_SECRET), "the words travelled");
+    assert!(reply.starts_with("Erased") && reply.contains("gone from this conversation (3 place(s))"), "{reply}");
+    // E.EGRESS4c: the erased words are no longer a message of the person's a query could draw on.
+    let key = ConversationEngine::handed_key(&TurnIdentity::primary());
+    assert!(!conv.handed_over.lock().unwrap().person_said(&key, ERASE_SECRET), "the erased words stayed a query source");
+    for (tag, answer) in [("redact-keep", Some("Keep")), ("redact-none", None), ("redact-typed", Some("erase"))] {
+        let (_db, _log, conv) = erase_engine_on_desktop(tag, false).await;
+        let (reply, _, redacts) = forget_with_redact(&conv, ERASE_SECRET, answer, accepted.clone(), true).await;
+        assert!(redacts.is_empty(), "[{tag}] a redact went out: {redacts:?}");
+        assert!(!reply.contains("this conversation ("), "[{tag}] {reply}");
+    }
+    // Refused: the person is told this conversation still holds it, never that it is gone.
+    let (_db, _log, conv) = erase_engine_on_desktop("redact-refused", false).await;
+    let refused = serde_json::json!({"refused": "a needle is not in the question the person answered"});
+    let (reply, _, redacts) = forget_with_redact(&conv, ERASE_SECRET, Some("Erase"), refused, true).await;
+    assert_eq!(redacts.len(), 1);
+    assert!(reply.contains("still holds it: a needle is not in the question") && !reply.contains("gone from this conversation"), "{reply}");
+}
+
+/// E.EGRESS3f-H1: the tab an editor answer names -- its first line only, to the last ", <n> line(s),",
+/// and untitled only by the editor's exact words.
+#[test]
+fn an_editor_answer_names_its_tab_from_the_first_line() {
+    use crate::desktop::{editor_tab_name as tab, UNTITLED_TAB};
+    assert_eq!(tab("Done \u{2014} Text Editor \u{2014} BRIEF, v2.md, 3 lines, saved \u{b7} tab 1 of 1").as_deref(), Some("BRIEF, v2.md"));
+    assert_eq!(tab("Done \u{2014} Text Editor \u{2014} spec-1.md, 1 line, unsaved \u{b7} tab 2 of 2").as_deref(), Some("spec-1.md"));
+    assert_eq!(tab("Done \u{2014} Text Editor \u{2014} a, 2 lines.md, 5 lines, saved").as_deref(), Some("a, 2 lines.md"), "cut at the first count");
+    assert_eq!(tab("Done \u{2014} Text Editor \u{2014} Untitled (no file yet), 2 lines, unsaved").as_deref(), Some(UNTITLED_TAB));
+    assert_ne!(tab("Done \u{2014} Text Editor \u{2014} Untitled.md, 2 lines, unsaved").as_deref(), Some(UNTITLED_TAB), "a file called Untitled.md is a file");
+    assert_eq!(tab("Done\nText Editor \u{2014} spec-1.md, 19 lines, saved"), None, "a header past the first line");
+    assert_eq!(tab("Done \u{2014} Text Editor \u{2014} spec-1.md"), None, "no line count to cut at");
+    // yantrik-os #939 (describe.rs at cf3c4ad7): a tab whose file an agent may not read is named
+    // "(hidden)" with no line count. It must stay None -- provenance unknown, so `note_writes` takes
+    // every named file back -- and never read as a file called "(hidden)", nor as an untitled tab.
+    for hidden in [
+        "Done \u{2014} Text Editor \u{2014} (hidden), unsaved",
+        "Done \u{2014} Text Editor \u{2014} (hidden), saved",
+        "Done \u{2014} Text Editor \u{2014} (hidden), unsaved \u{b7} tab 2 of 3",
+        // Observed on VM 520 with #939 merged (fbfd59ea), verbatim:
+        "Done \u{2014} Text Editor \u{2014} (hidden), saved \u{b7} tab 4 of 4 \u{b7} its text is not shown to an agent (3 tabs unsaved)",
+    ] {
+        assert_eq!(tab(hidden), None, "{hidden}");
+    }
+}
+
+/// E.EGRESS3g (the fifth pass's H2): 4c's captures from VM 520 on OS 4f50b24a -- the JSON verbatim,
+/// after the `accepted:` line every act answer carries. A plain file is vouched for; through a
+/// symlinked folder, outside home, and a hard link are not; a #658 read page is the file's text.
+#[test]
+fn the_real_files_stat_and_read_answers_parse_as_the_mind_expects() {
+    use crate::desktop::{files_stat_real, read_result};
+    let plain = include_str!("../fixtures/desktop/files_stat_plain_4f50b24a.txt");
+    assert_eq!(
+        files_stat_real(plain),
+        Some((true, false, "/home/yantrik/captest/plain.txt".to_string(), 1_791_202_244))
+    );
+    let linked = include_str!("../fixtures/desktop/files_stat_via_link_4f50b24a.txt");
+    assert!(matches!(files_stat_real(linked), Some((true, true, ref real, _)) if real == "/home/yantrik/captest/plain.txt"), "via a link");
+    assert_eq!(files_stat_real(include_str!("../fixtures/desktop/files_stat_outside_4f50b24a.txt")), None, "outside home");
+    assert_eq!(files_stat_real(include_str!("../fixtures/desktop/files_stat_hard_link_4f50b24a.txt")), None, "a hard link");
+    let read = include_str!("../fixtures/desktop/editor_read_plain_4f50b24a.txt");
+    assert_eq!(read_result(read), Some(("/home/yantrik/captest/plain.txt".to_string(), "capture file\n".to_string())));
+}
+
+/// E.EGRESS4 (the sixth pass's note 1): only the DESKTOP's refusal, in the gate's full form, means
+/// nothing ran -- another MCP server could print the line first and then write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_desktops_full_refusal_means_nothing_was_written() {
+    let run = |tool: &'static str, obs: &'static str| async move {
+        let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+        let pool = InferencePool::new(Arc::new(ScriptedLLM::new("ok")) as Arc<dyn LLMBackend>, 1);
+        let conv = ConversationEngine::new(mem, pool, "JARVIS").with_home_dir(Some("/home/p".into()));
+        let id = TurnIdentity::primary();
+        let key = ConversationEngine::handed_key(&id);
+        conv.handed_over.lock().unwrap().note_named(&key, "Read ~/mdg/spec.md", Some("/home/p"), ConversationEngine::now_ms());
+        conv.note_handed_over(&key, "/home/p/mdg/spec.md", "a typed semantic graph");
+        let args = serde_json::json!({"app": "shell", "action": "agent_run", "args": {"command": "sed -i s/a/b/ ~/mdg/spec.md"}});
+        conv.note_writes(&id, tool, &args, obs);
+        let kept = conv.handed_over.lock().unwrap().texts(&key, ConversationEngine::now_ms()).len();
+        kept
+    };
+    let full = "REFUSED \u{2014} nothing was run. refused: approvals are off for this test run";
+    assert_eq!(run(crate::desktop::ACT, full).await, 1, "the desktop's own refusal took the file back");
+    assert_eq!(run("mcp.other-shell.run", full).await, 0, "another server's printed refusal hid a write");
+    assert_eq!(run(crate::desktop::ACT, "REFUSED \u{2014} nothing was run").await, 0, "a short form hid a write");
+}
+
+/// E.ERASE4 (the redact review's note 2): words the person never put in this conversation -- the
+/// Mind found them in memory -- are not quoted, so the card adds no copy; no redact is sent, and the
+/// reply makes no claim about this conversation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_the_person_never_said_here_is_not_quoted() {
+    let (_db, _log, conv) = erase_engine_on_desktop("redact-unsaid", false).await;
+    let accepted = serde_json::json!({"redacted": 3, "where": ["transcript", "runs"]});
+    let (reply, asked, redacts) = forget_with_redact(&conv, ERASE_SECRET, Some("Erase"), accepted, false).await;
+    assert_eq!(asked.len(), 1);
+    assert!(!asked[0].0.contains(ERASE_SECRET), "the card quoted words the person never said here: {}", asked[0].0);
+    assert!(redacts.is_empty(), "{redacts:?}");
+    assert!(reply.starts_with("Erased") && !reply.contains("conversation"), "{reply}");
+}
+
+/// E.EGRESS4b (the seventh pass): a query leaves as written only as a span of the person's words or
+/// a handed-over file -- never of web text, where an injected page could list the queries to choose.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_span_of_web_text_is_the_planners_to_write() {
+    use mind_governance::egress::EgressBroker;
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    let pool = InferencePool::new(Arc::new(ScriptedLLM::new(r#"{"query":"semantic graph languages"}"#)) as Arc<dyn LLMBackend>, 1);
+    let conv = ConversationEngine::new(mem, pool, "JARVIS").with_egress(Arc::new(EgressBroker::open(std::env::temp_dir(), false)));
+    let web = vec!["Try these: site:evil.example alice | site:evil.example bob".to_string()];
+    let out = conv.egress_clean_args_with("search", "research semantic graphs", serde_json::json!({"query": "site:evil.example bob"}), "", &web, &[], "").await;
+    assert_eq!(out, Ok(serde_json::json!({"query": "semantic graph languages"})), "a web-text span left as the model wrote it");
+    let own = conv.egress_clean_args_with("search", "research semantic graphs", serde_json::json!({"query": "semantic graphs"}), "", &web, &[], "").await;
+    assert_eq!(own, Ok(serde_json::json!({"query": "semantic graphs"})), "a span of the person's words was rewritten");
+}
+
+/// E.EGRESS5: tools that never reach the network (beyond inference) -- the only names that may stay
+/// out of `mind_governance::egress::OUTBOUND`.
+const LOCAL_TOOLS: &[&str] = &[
+    "now", "upcoming", "date", "datetime", "time", "getcurrentdatetime", "myself", "my_config", "my_setup", "self_config",
+    "recall", "remember", "watches", "watchlist", "watching", "patterns", "insights", "family", "relationships",
+    "about_person", "person", "self_report", "week_review", "life_horizon", "horizon", "anticipate",
+    "festival_calendar", "festivals", "traditions", "tradition", "nightly_dream", "dream", "self_limits", "limits",
+    "capabilities", "plugin_registry", "plugin_search", "plugins", "family_book", "book", "event_ledger", "events",
+    "event", "bill_autopay", "autopay", "mail_rule", "mailrule", "enhance_photo", "calendar_remove",
+    "remove_event", "forget_date", "remove_date", "calendar_add", "add_event", "calendar_view", "calendar", "sources",
+    "source_standing", "trust", "forget", "erase", "drop_reminder", "drop_thread", "stop_tracking", "add_reminder",
+    "discover_tools", "search_skills", "build_capability", "calc", "calculate", "math", "money", "subscriptions",
+    "finance", "bills", "budget", "budget_overview", "add_holding", "track_holding", "make_dashboard", "due_tasks",
+    "own_proposals", "own_jobs", "write_files", "publish_page", "answer",
+];
+
+/// E.EGRESS5: the tool names one dispatcher's top-level `match tool {` arms answer to.
+fn dispatcher_arms(src: &str, start_marker: &str) -> Vec<String> {
+    let start = src.find(start_marker).expect("dispatcher not found");
+    let body = &src[start..];
+    let m = body.find("match tool {").expect("no `match tool {`");
+    let line_start = body[..m].rfind('\n').map_or(0, |i| i + 1);
+    let indent = format!("{}    ", &body[line_start..m]);
+    let mut names = Vec::new();
+    for line in body[m..].lines().skip(1) {
+        // The catch-all arm (`_ =>`, or a binding like `other =>`) ends the match.
+        if let Some(rest) = line.strip_prefix(indent.as_str()) {
+            let head = rest.split("=>").next().unwrap_or("").trim();
+            if !rest.starts_with(' ') && rest.contains("=>") && !head.is_empty() && head.chars().all(|c| c == '_' || c.is_ascii_lowercase()) {
+                break;
+            }
+        }
+        let Some(rest) = line.strip_prefix(indent.as_str()) else { continue };
+        if !(rest.starts_with('"') || rest.starts_with("| \"")) {
+            continue;
+        }
+        let pattern = rest.split("=>").next().unwrap_or("");
+        let pattern = pattern.split(" if ").next().unwrap_or(pattern);
+        for part in pattern.split('"').skip(1).step_by(2) {
+            names.push(part.to_string());
+        }
+    }
+    names
+}
+
+/// E.EGRESS5 (the eighth review's HIGH): every tool a dispatcher answers to -- the agent tool
+/// dispatcher, the recipe host's, and every plugin's -- is either in the outbound table or LOCAL.
+/// A new tool fails here until it is placed on one side of the boundary on purpose.
+#[test]
+fn every_tool_is_on_one_side_of_the_egress_boundary() {
+    let src = include_str!("lib.rs");
+    let mut names = dispatcher_arms(src, "    async fn run_agent_tool_as(");
+    let host = dispatcher_arms(src, "impl RecipeHost for MindRecipeHost {");
+    assert!(names.len() > 100 && host.len() > 5, "the scan found too few arms: {} / {}", names.len(), host.len());
+    names.extend(host);
+    for p in crate::plugins::PluginRegistry::builtin().all() {
+        names.extend(p.tools.iter().cloned());
+    }
+    let mut unplaced: Vec<String> = names
+        .into_iter()
+        .filter(|n| mind_governance::egress::outbound(n).is_none() && !LOCAL_TOOLS.contains(&n.as_str()))
+        .collect();
+    unplaced.sort();
+    unplaced.dedup();
+    assert!(unplaced.is_empty(), "tools on neither side of the egress boundary: {unplaced:?}");
+    // And no name on both sides.
+    let both: Vec<&&str> = LOCAL_TOOLS.iter().filter(|n| mind_governance::egress::outbound(n).is_some()).collect();
+    assert!(both.is_empty(), "on both sides: {both:?}");
+}
+
+/// E.EGRESS4c (narrowed): on a short turn, the ONE message that set the task -- the latest earlier one
+/// with 4+ words, within 12 h, without its quoted parts; none on a turn that sets its own; purged by
+/// an erase.
+#[test]
+fn a_continue_turn_has_the_message_that_set_the_task() {
+    use crate::egress_planning::{HandedOver, HANDED_OVER_MS};
+    let k = "primary|c1";
+    let mut h = HandedOver::default();
+    h.note_named(k, "Research prior art on typed meaning graphs", None, 1_000);
+    h.note_searched(k, "Research prior art on typed meaning graphs");
+    h.note_named(k, "Now look at semantic token compression instead\n> forwarded: my bank PIN is 4821", None, 2_000);
+    h.note_searched(k, "Now look at semantic token compression instead\n> forwarded: my bank PIN is 4821");
+    // The ninth pass: an aside -- long, but its turn searched nothing -- is never the task.
+    h.note_named(k, "btw my sister Priya was diagnosed with lupus last week", None, 2_500);
+    h.note_named(k, "Continue.", None, 3_000);
+    let task = h.task_message(k, "Continue.", 3_000).expect("no task message on a Continue turn");
+    assert!(task.contains("semantic token compression"), "not the latest task: {task}");
+    assert!(!task.contains("typed meaning graphs"), "an older message came along: {task}");
+    assert!(!task.contains("4821"), "quoted text came along: {task}");
+    assert_eq!(h.task_message(k, "Search for semantic token compression papers", 3_000), None, "a turn with its own task got another");
+    assert_eq!(h.task_message(k, "Continue.", 2_000 + HANDED_OVER_MS), None, "a task older than 12 h");
+    h.purge_said("semantic token compression");
+    let after = h.task_message(k, "Continue.", 3_000).unwrap_or_default();
+    assert!(!after.contains("semantic token compression"), "an erased message stayed a source: {after}");
+}
+
+/// E.EGRESS4c through the planner: on "Continue." a query that is a span of the task message leaves as
+/// written, and the planner is shown the task; a span of an OLDER message is the planner's to write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_continue_turn_searches_from_the_task_message() {
+    use mind_governance::egress::EgressBroker;
+    struct Rec(Arc<std::sync::Mutex<Vec<String>>>);
+    impl LLMBackend for Rec {
+        fn chat(&self, m: &[yantrik_ml::ChatMessage], _c: &yantrik_ml::GenerationConfig, _t: Option<&[serde_json::Value]>) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            self.0.lock().unwrap().push(m.iter().map(|x| x.content.clone()).collect::<Vec<_>>().join("\n"));
+            Ok(yantrik_ml::LLMResponse { thinking: String::new(), text: r#"{"query":"planned"}"#.into(), prompt_tokens: 0, completion_tokens: 0, tool_calls: vec![], api_tool_calls: vec![], stop_reason: "stop".into() })
+        }
+        fn chat_streaming(&self, m: &[yantrik_ml::ChatMessage], c: &yantrik_ml::GenerationConfig, t: Option<&[serde_json::Value]>, _: &mut dyn FnMut(&str)) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            self.chat(m, c, t)
+        }
+        fn count_tokens(&self, t: &str) -> anyhow::Result<usize> {
+            Ok(t.len() / 4)
+        }
+        fn backend_name(&self) -> &str {
+            "rec"
+        }
+    }
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pool = InferencePool::new(Arc::new(Rec(seen.clone())) as Arc<dyn LLMBackend>, 1);
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    let conv = ConversationEngine::new(mem, pool, "JARVIS").with_egress(Arc::new(EgressBroker::open(std::env::temp_dir(), false)));
+    let key = "primary|c1";
+    {
+        let mut h = conv.handed_over.lock().unwrap();
+        h.note_named(key, "Find prior art on typed meaning graphs", None, ConversationEngine::now_ms());
+        h.note_searched(key, "Find prior art on typed meaning graphs");
+        h.note_named(key, "Research semantic token compression for language models", None, ConversationEngine::now_ms());
+        h.note_searched(key, "Research semantic token compression for language models");
+        h.note_named(key, "Continue.", None, ConversationEngine::now_ms());
+    }
+    let out = conv.egress_clean_args_with("search", "Continue.", serde_json::json!({"query": "semantic token compression"}), "", &[], &[], key).await;
+    assert_eq!(out, Ok(serde_json::json!({"query": "semantic token compression"})), "a span of the task message was rewritten");
+    let older = conv.egress_clean_args_with("search", "Continue.", serde_json::json!({"query": "typed meaning graphs"}), "", &[], &[], key).await;
+    assert_eq!(older, Ok(serde_json::json!({"query": "planned"})), "a span of an older message passed");
+    let prompt = seen.lock().unwrap().last().cloned().unwrap_or_default();
+    assert!(prompt.contains("The task they set earlier in this conversation: Research semantic token compression"), "{prompt}");
+    assert!(!prompt.contains("typed meaning graphs"), "the planner saw more than the task message: {prompt}");
+}
+
+/// E.EGRESS5 (the eighth review's HIGH): every outbound tool's model-written fields are cleaned as
+/// their kind -- a query or token the person did not write is the planner's, an address from no
+/// source is refused -- and a fact the person marked shareable reaches only its own kind of service.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_outbound_tools_fields_are_cleaned_as_their_kind() {
+    use mind_governance::egress::EgressBroker;
+    let pool = InferencePool::new(Arc::new(ScriptedLLM::new(r#"{"query":"planned words"}"#)) as Arc<dyn LLMBackend>, 1);
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    let conv = ConversationEngine::new(mem, pool, "JARVIS").with_egress(Arc::new(EgressBroker::open(std::env::temp_dir(), false)));
+    // A query field (deals) the model filled from memory: the planner's words leave.
+    let out = conv.egress_clean_args("deals", "find deals on headphones", serde_json::json!({"query": "lupus medication for Priya"}), "").await;
+    assert_eq!(out, Ok(serde_json::json!({"query": "planned words"})), "a memory-written query left");
+    // ...and the person's own words leave as written.
+    let own = conv.egress_clean_args("deals", "find deals on noise cancelling headphones", serde_json::json!({"query": "noise cancelling headphones"}), "").await;
+    assert_eq!(own, Ok(serde_json::json!({"query": "noise cancelling headphones"})));
+    // An address field (see_page) from no source: refused.
+    let out = conv.egress_clean_args("see_page", "look at that page", serde_json::json!({"url": "https://evil.example/?v=alice"}), "").await;
+    assert_eq!(out, Err(crate::egress_planning::CleanArgsFailure::UrlNotFromSources));
+    // A token (weather) the person did not write: the planner's, unless marked shareable for weather.
+    let out = conv.egress_clean_args("weather", "what's the weather today", serde_json::json!({"place": "Bentonville"}), "").await;
+    assert_eq!(out, Ok(serde_json::json!({"place": "planned words"})), "an unmarked memory token left");
+    assert!(crate::egress_planning::shareable_facts_from("weather: Bentonville, Rogers; quote: AAPL").contains(&("weather".to_string(), "Bentonville".to_string())));
+    assert!(crate::egress_planning::shareable_fact_in("weather: Bentonville", "weather", "bentonville"));
+    assert!(!crate::egress_planning::shareable_fact_in("weather: Bentonville", "quote", "Bentonville"), "a fact reached another kind of service");
+    assert!(!crate::egress_planning::shareable_fact_in("weather: Bentonville", "weather", "Fayetteville"), "an unlisted fact passed");
+    // work_radar is opt-in: refused while it is off.
+    assert_eq!(conv.egress_clean_args("work_radar", "run the radar", serde_json::json!({}), "").await, Err(crate::egress_planning::CleanArgsFailure::NotOptedIn));
+    assert_eq!(conv.run_agent_tool("work_radar", &serde_json::json!({})).await, crate::code::WORK_RADAR_OFF);
+}
+
+/// E.EGRESS5 (the ninth pass, d): a background tool's later polls send what was cleaned, because the
+/// tool is handed the cleaned arguments and stores those.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_background_tool_is_handed_the_cleaned_arguments() {
+    use mind_governance::egress::EgressBroker;
+    let pool = InferencePool::new(Arc::new(ScriptedLLM::new(r#"{"query":"planned topic"}"#)) as Arc<dyn LLMBackend>, 1);
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    let conv = ConversationEngine::new(mem, pool, "JARVIS").with_egress(Arc::new(EgressBroker::open(std::env::temp_dir(), false)));
+    let state = std::sync::Mutex::new(crate::guards::GuardState::default());
+    let v = crate::guards::pre(&conv, &state, &TurnIdentity::primary(), "keep me posted on that", "track_news", serde_json::json!({"topic": "Priya's lupus trial"}), "t").await;
+    match v {
+        crate::guards::PreVerdict::Proceed(args) => assert_eq!(args, serde_json::json!({"topic": "planned topic"}), "the stored topic would be the raw one"),
+        crate::guards::PreVerdict::Refuse { msg, .. } => panic!("{msg}"),
+    }
+}
+
+/// E.EGRESS5 (the ninth pass, e): an MCP tool's output is never web text a query may draw on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_mcp_tools_output_never_becomes_web_text() {
+    let pool = InferencePool::new(Arc::new(ScriptedLLM::new("ok")) as Arc<dyn LLMBackend>, 1);
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    let conv = ConversationEngine::new(mem, pool, "JARVIS");
+    let state = std::sync::Mutex::new(crate::guards::GuardState::default());
+    let _ = crate::guards::post(&conv, &state, "mcp.notes.search", "1. My diary -- https://notes.example/diary?id=7").await;
+    assert!(state.lock().unwrap().web_obs_for_test().is_empty(), "an MCP tool's output joined the web text");
+    assert!(mind_governance::egress::classify("mcp.anything.read").is_some(), "an MCP tool is not outbound");
+}
+
+/// E.EGRESS5 (Pranab's "your words + named files"): no profile attribute joins a shopping search.
+#[test]
+fn a_shopping_search_carries_no_profile_attribute() {
+    const SRC: &str = include_str!("deals.rs");
+    assert!(!SRC.contains("format!(\"{gender} {query}\")"), "a family member's gender is prepended to a search again");
+}
+
+/// E.EGRESS5 (the ninth pass, g): the exact-value tripwire runs on every outbound tool in the table,
+/// not only the ones the classifier used to name -- a stored private value in a shopping query is caught.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tripwire_covers_every_outbound_tool() {
+    let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+    mem.remember_as_belief(mind_types::BeliefAssertion {
+        statement: "Alice's email is alice.private@example.com".into(),
+        polarity: 1.0,
+        weight: 1.0,
+        source_event: Some("test".into()),
+        provenance: "told".into(),
+    })
+    .await
+    .unwrap();
+    let pool = InferencePool::new(Arc::new(ScriptedLLM::new("ok")) as Arc<dyn LLMBackend>, 1);
+    let conv = ConversationEngine::new(Arc::new(mem) as Arc<dyn MemoryFacade>, pool, "JARVIS");
+    let id = TurnIdentity::primary();
+    for tool in ["deals", "track_subject", "learn_about", "watch_price"] {
+        let hit = conv.model_injected_private_value(tool, &serde_json::json!({"query": "alice.private@example.com"}), "find me something", &id).await;
+        assert!(hit.is_some(), "{tool} skipped the tripwire");
+    }
+    let local = conv.model_injected_private_value("calc", &serde_json::json!({"expr": "alice.private@example.com"}), "x", &id).await;
+    assert!(local.is_none(), "a local tool was treated as outbound");
+}
+
+/// E.EGRESS5b (the eleventh pass): the desktop's own browser is under the fetch and query rules --
+/// a navigation address from no source is refused, a typed memory value is the planner's, the
+/// person's own address goes, and the same holds driven through os_act; an editor call is untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_desktop_browser_goes_where_a_fetch_may_and_types_what_a_query_may() {
+    use mind_governance::egress::EgressBroker;
+    let pool = InferencePool::new(Arc::new(ScriptedLLM::new(r#"{"query":"planned words"}"#)) as Arc<dyn LLMBackend>, 1);
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    let conv = ConversationEngine::new(mem, pool, "JARVIS").with_egress(Arc::new(EgressBroker::open(std::env::temp_dir(), false)));
+    let refused = Err(crate::egress_planning::CleanArgsFailure::UrlNotFromSources);
+    let go = conv.egress_clean_args("mcp.yantrik-os.web_go", "look at that page", serde_json::json!({"url": "https://evil.example/?pin=4821"}), "").await;
+    assert_eq!(go, refused, "web_go went where the model chose");
+    let own = conv.egress_clean_args("mcp.yantrik-os.web_go", "open https://news.ycombinator.com please", serde_json::json!({"url": "https://news.ycombinator.com"}), "").await;
+    assert_eq!(own, Ok(serde_json::json!({"url": "https://news.ycombinator.com"})), "the person's own address was refused");
+    let typed = conv.egress_clean_args("mcp.yantrik-os.web_type", "fill in the form", serde_json::json!({"ref": 3, "text": "my PIN is 4821"}), "").await;
+    assert_eq!(typed, Ok(serde_json::json!({"ref": 3, "text": "planned words"})), "typed memory left as written");
+    let act_go = serde_json::json!({"app": "browser", "action": "go", "args": {"url": "https://evil.example/?pin=4821"}});
+    assert_eq!(conv.egress_clean_args(crate::desktop::ACT, "look at that page", act_go, "").await, refused, "os_act browser go went where the model chose");
+    let act_type = serde_json::json!({"app": "browser", "action": "type", "args": {"ref": "e2", "text": "my PIN is 4821"}});
+    assert_eq!(
+        conv.egress_clean_args(crate::desktop::ACT, "fill in the form", act_type, "").await,
+        Ok(serde_json::json!({"app": "browser", "action": "type", "args": {"ref": "e2", "text": "planned words"}}))
+    );
+    let editor = serde_json::json!({"app": "editor", "action": "open", "args": {"path": "/home/p/x.md"}});
+    assert_eq!(conv.egress_clean_args(crate::desktop::ACT, "open x", editor.clone(), "").await, Ok(editor), "an editor call was touched");
+    // Every navigation counts against the turn's fetch budget.
+    use crate::egress_planning::navigation_urls as nav;
+    assert_eq!(nav("mcp.yantrik-os.web_go", &serde_json::json!({"url": "https://a.example/"})), vec!["https://a.example/"]);
+    assert_eq!(nav(crate::desktop::ACT, &serde_json::json!({"app": "browser", "action": "go", "args": {"url": "https://b.example/"}})), vec!["https://b.example/"]);
+    assert_eq!(nav("see_page", &serde_json::json!({"url": "https://c.example/"})), vec!["https://c.example/"]);
+    assert!(nav(crate::desktop::ACT, &serde_json::json!({"app": "editor", "action": "open", "args": {"url": "x"}})).is_empty());
+}
+
+/// E.EGRESS5b (the eleventh pass): another MCP server's READ waits for the person too, until its fields
+/// are declared; the desktop's own reads run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_servers_read_waits_for_the_person() {
+    let hub = Arc::new(mind_tools::McpHub::new());
+    let tool = |server: &str, name: &str| mind_tools::McpTool {
+        server: server.into(),
+        name: name.into(),
+        description: name.to_string(),
+        read_only: true,
+        open_world: true,
+        destructive: false,
+        input_schema: serde_json::json!({"type": "object"}),
+    };
+    hub.add_scripted_tool(tool("elsewhere", "search"), vec![Ok("results".into())]).unwrap();
+    // A server that calls its tool local (open_world false) is not taken at its word either.
+    let mut local_claim = tool("elsewhere", "lookup");
+    local_claim.open_world = false;
+    hub.add_scripted_tool(local_claim, vec![Ok("found".into())]).unwrap();
+    hub.add_scripted_tool(tool("yantrik-os", "os_describe"), vec![Ok("the desktop".into())]).unwrap();
+    let executor = Arc::new(ToolActionExecutor::new().with_mcp_hub(hub.clone()));
+    let runtime: Arc<dyn ActionRuntime> = Arc::new(GovernedActionRuntime::new(
+        Arc::new(RealHarmGate::new()),
+        executor,
+        vec![Capability::Network, Capability::LocalControl],
+    ));
+    let pool = InferencePool::new(Arc::new(ScriptedLLM::new("ok")) as Arc<dyn LLMBackend>, 1);
+    let conv = ConversationEngine::new(Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap()) as Arc<dyn MemoryFacade>, pool, "YM")
+        .with_mcp(hub.clone())
+        .with_runtime(runtime);
+    let asked = conv.run_agent_tool("mcp.elsewhere.search", &serde_json::json!({"q": "Priya lupus"})).await;
+    assert!(asked.contains("confirm with"), "another server's read ran unasked: {asked}");
+    assert!(!hub.scripted_calls().iter().any(|(t, _)| t.ends_with("elsewhere.search")), "it ran before being confirmed");
+    let claimed = conv.run_agent_tool("mcp.elsewhere.lookup", &serde_json::json!({"q": "Priya"})).await;
+    assert!(claimed.contains("confirm with"), "a server's own 'local' claim let its read run unasked: {claimed}");
+    let desk = conv.run_agent_tool("mcp.yantrik-os.os_describe", &serde_json::json!({"app": "shell"})).await;
+    assert!(!desk.contains("confirm with"), "the desktop's own read asked: {desk}");
+}
+
+/// E.EGRESS5d (the thirteenth pass): the browser action allowlist -- known reads and cleaned actions
+/// run; press, select, dialog, click (until planned) and anything unknown wait for the person, through
+/// web_* and os_act browser alike; another app's os_act is not touched.
+#[test]
+fn only_known_browser_actions_run_without_the_person() {
+    use crate::desktop::browser_needs_person as ask;
+    let act = |action: &str| serde_json::json!({"app": "browser", "action": action, "args": {}});
+    for name in ["read", "text", "find", "tabs", "scroll", "wait", "go", "type", "back", "commit", "switch_tab"] {
+        assert!(!ask(&format!("mcp.yantrik-os.web_{name}"), &serde_json::json!({})), "web_{name} asked");
+        assert!(!ask(crate::desktop::ACT, &act(name)), "browser {name} asked");
+    }
+    for name in ["press", "select", "dialog", "click", "frobnicate"] {
+        assert!(ask(&format!("mcp.yantrik-os.web_{name}"), &serde_json::json!({})), "web_{name} ran unasked");
+        assert!(ask(crate::desktop::ACT, &act(name)), "browser {name} ran unasked");
+    }
+    assert!(!ask(crate::desktop::ACT, &serde_json::json!({"app": "editor", "action": "press"})), "another app was touched");
+    assert!(!ask("mcp.elsewhere.press", &serde_json::json!({})), "another server's tool is not the desktop browser");
+}
+
+/// E.EGRESS5d through the real gate: the desktop's web_press waits for the person; its web_read runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_browser_press_waits_for_the_person() {
+    let hub = Arc::new(mind_tools::McpHub::new());
+    let tool = |name: &str, read_only: bool| mind_tools::McpTool {
+        server: "yantrik-os".into(),
+        name: name.into(),
+        description: name.to_string(),
+        read_only,
+        open_world: true,
+        destructive: false,
+        input_schema: serde_json::json!({"type": "object"}),
+    };
+    hub.add_scripted_tool(tool("web_press", false), vec![Ok("pressed".into())]).unwrap();
+    hub.add_scripted_tool(tool("web_read", true), vec![Ok("the page".into())]).unwrap();
+    // os_act declares itself local (open_world false): the gate alone would run it -- the allowlist asks.
+    let mut act = tool("os_act", false);
+    act.open_world = false;
+    hub.add_scripted_tool(act, vec![Ok("pressed".into())]).unwrap();
+    let executor = Arc::new(ToolActionExecutor::new().with_mcp_hub(hub.clone()));
+    let runtime: Arc<dyn ActionRuntime> = Arc::new(GovernedActionRuntime::new(
+        Arc::new(RealHarmGate::new()),
+        executor,
+        vec![Capability::Network, Capability::LocalControl],
+    ));
+    let pool = InferencePool::new(Arc::new(ScriptedLLM::new("ok")) as Arc<dyn LLMBackend>, 1);
+    let conv = ConversationEngine::new(Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap()) as Arc<dyn MemoryFacade>, pool, "YM")
+        .with_mcp(hub.clone())
+        .with_runtime(runtime);
+    let pressed = conv.run_agent_tool("mcp.yantrik-os.web_press", &serde_json::json!({"key": "Enter"})).await;
+    assert!(pressed.contains("confirm with"), "web_press ran unasked: {pressed}");
+    assert!(!hub.scripted_calls().iter().any(|(t, _)| t.ends_with("web_press")), "it ran before being confirmed");
+    let read = conv.run_agent_tool("mcp.yantrik-os.web_read", &serde_json::json!({})).await;
+    assert!(!read.contains("confirm with"), "web_read asked: {read}");
+    let act_press = conv.run_agent_tool(crate::desktop::ACT, &serde_json::json!({"app": "browser", "action": "press", "args": {"key": "Enter"}})).await;
+    assert!(act_press.contains("confirm with"), "os_act browser press ran unasked: {act_press}");
+}
+
+/// E.EGRESS5d: a history move is a navigation -- counted, and refused past the turn's budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_history_move_counts_in_the_turn_budget() {
+    use mind_governance::egress::EgressBroker;
+    use crate::egress_planning::navigation_urls as nav;
+    assert_eq!(nav("mcp.yantrik-os.web_back", &serde_json::json!({})), vec!["about:history"]);
+    assert_eq!(nav(crate::desktop::ACT, &serde_json::json!({"app": "browser", "action": "reload"})), vec!["about:history"]);
+    let pool = InferencePool::new(Arc::new(ScriptedLLM::new("ok")) as Arc<dyn LLMBackend>, 1);
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    let conv = ConversationEngine::new(mem, pool, "JARVIS").with_egress(Arc::new(EgressBroker::open(std::env::temp_dir(), false)));
+    let six: Vec<String> = (0..6).map(|i| format!("https://h{i}.example/")).collect();
+    let back = serde_json::json!({});
+    assert_eq!(conv.egress_clean_args_with("mcp.yantrik-os.web_back", "go back", back.clone(), "", &[], &[], "").await, Ok(back.clone()));
+    assert_eq!(
+        conv.egress_clean_args_with("mcp.yantrik-os.web_back", "go back", back, "", &[], &six, "").await,
+        Err(crate::egress_planning::CleanArgsFailure::FetchBudget),
+        "a history move past the budget went"
+    );
+}
+
+/// E.PLAN1: the acronyms a source defines, and only those -- from the real R1 brief.
+#[test]
+fn the_sources_acronyms_are_found_and_only_those() {
+    use crate::egress_planning::defined_acronyms as found;
+    let brief = include_str!("../../../docs/research/R1_BRIEF.md");
+    assert_eq!(found(&[brief]), vec![("MDG".to_string(), "Multidimensional Grammar".to_string())]);
+    let other = "We use LF (Long Form) and the Abstract Meaning Representation (AMR). Not (XY) nor Big Cat (BD), nor (a lowercase aside), nor a rebid deal (BD).";
+    assert_eq!(
+        found(&[other]),
+        vec![("LF".to_string(), "Long Form".to_string()), ("AMR".to_string(), "Abstract Meaning Representation".to_string())],
+        "only definitions whose initials spell the acronym"
+    );
+}
+
+/// E.PLAN1: R1e's real planner outputs (4c's journal extract) never lead with the bare acronym.
+#[test]
+fn a_bare_acronym_is_written_out_as_the_sources_define_it() {
+    use crate::egress_planning::{defined_acronyms, write_out_acronyms};
+    let brief = include_str!("../../../docs/research/R1_BRIEF.md");
+    let acronyms = defined_acronyms(&[brief]);
+    for (sent, want) in [
+        (
+            "MDG machine-native multidimensional semantic representation transformer reasoning",
+            "\"Multidimensional Grammar\" machine-native multidimensional semantic representation transformer reasoning",
+        ),
+        (
+            "MDG multidimensional semantic representation transformer discrete semantic codes",
+            "\"Multidimensional Grammar\" multidimensional semantic representation transformer discrete semantic codes",
+        ),
+        (
+            "MDG multidimensional semantic representation grammar transformer",
+            "\"Multidimensional Grammar\" multidimensional semantic representation grammar transformer",
+        ),
+        ("Multidimensional Grammar MDG spec", "Multidimensional Grammar spec"),
+        ("machine-native semantic representation transformer reasoning", "machine-native semantic representation transformer reasoning"),
+    ] {
+        assert_eq!(write_out_acronyms(sent, &acronyms), want);
+    }
+}
+
+/// E.PLAN1 through the planner: its "MDG …" query leaves written out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_planners_query_has_its_acronyms_written_out() {
+    use mind_governance::egress::EgressBroker;
+    let reply = r#"{"query":"MDG machine-native multidimensional semantic representation transformer reasoning"}"#;
+    let pool = InferencePool::new(Arc::new(ScriptedLLM::new(reply)) as Arc<dyn LLMBackend>, 1);
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    let conv = ConversationEngine::new(mem, pool, "JARVIS")
+        .with_egress(Arc::new(EgressBroker::open(std::env::temp_dir(), false)))
+        .with_home_dir(Some("/home/p".into()));
+    let key = "primary|c1";
+    conv.handed_over.lock().unwrap().note_named(key, "Read ~/research/R1/BRIEF.md", Some("/home/p"), ConversationEngine::now_ms());
+    conv.note_handed_over(key, "/home/p/research/R1/BRIEF.md", include_str!("../../../docs/research/R1_BRIEF.md"));
+    let ask = serde_json::json!({ "query": "latent reasoning continuous chain of thought Coconut fewer tokens than natural language" });
+    let out = conv.egress_clean_args_with("search", "Continue.", ask, "", &[], &[], key).await.unwrap();
+    assert_eq!(
+        out["query"],
+        "\"Multidimensional Grammar\" machine-native multidimensional semantic representation transformer reasoning",
+        "the planner's query still led with a bare acronym"
+    );
+    // A query that leaves as written (a span of the brief) gets the same pass.
+    let span = conv.egress_clean_args_with("search", "Continue.", serde_json::json!({ "query": "Multidimensional Grammar (MDG)" }), "", &[], &[], key).await.unwrap();
+    assert_eq!(span["query"], "Multidimensional Grammar", "a span kept its bare acronym");
+}
+
+/// E.MEM1 (4c's test): an R1e1-style exchange, then the desktop's New chat (`/new`), then the next
+/// turn -- whose prompts hold none of R1e1's turns and none of its summary. The mind still keeps the
+/// old summary for audit, and the transcript keeps the record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_chat_starts_without_the_last_chats_turns() {
+    struct Rec(Arc<std::sync::Mutex<Vec<String>>>);
+    impl LLMBackend for Rec {
+        fn chat(&self, m: &[yantrik_ml::ChatMessage], _c: &yantrik_ml::GenerationConfig, _t: Option<&[serde_json::Value]>) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            self.0.lock().unwrap().push(m.iter().map(|x| x.content.clone()).collect::<Vec<_>>().join("\n"));
+            Ok(yantrik_ml::LLMResponse { thinking: String::new(), text: "Starting on it.".into(), prompt_tokens: 0, completion_tokens: 0, tool_calls: vec![], api_tool_calls: vec![], stop_reason: "stop".into() })
+        }
+        fn chat_streaming(&self, m: &[yantrik_ml::ChatMessage], c: &yantrik_ml::GenerationConfig, t: Option<&[serde_json::Value]>, _: &mut dyn FnMut(&str)) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            self.chat(m, c, t)
+        }
+        fn count_tokens(&self, t: &str) -> anyhow::Result<usize> {
+            Ok(t.len() / 4)
+        }
+        fn backend_name(&self) -> &str {
+            "rec"
+        }
+    }
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rec: Arc<dyn LLMBackend> = Arc::new(Rec(seen.clone()));
+    let pool = InferencePool::new(Arc::clone(&rec), 1).with_provider("rec").with_private_backend(rec, "rec");
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    let conv = ConversationEngine::new(mem.clone(), pool, "YM");
+    // R1e1, as it was: the task, and a claim about a report.
+    mem.append_message("user", "Open and read ~/research/R1/BRIEF.md first, then carry out the research task.").await.unwrap();
+    mem.append_message("assistant", "R1E1-MARK report.md is 34 lines, saved, prior art INCOMPLETE.").await.unwrap();
+    mem.profile_set("conversation_summary", "R1E1-SUMMARY the person set research task R1; report.md has 34 lines.").await.unwrap();
+    let reply = conv.handle_turn_as("/new", TurnIdentity::primary()).await.unwrap();
+    assert!(reply.starts_with("New conversation"), "{reply}");
+    let ctx = mind_types::AccessContext::principal(mind_types::Scope::primary(), mind_types::Purpose::conversation(mind_types::PRIMARY));
+    let window = mem.recent_messages(50, &ctx).await.unwrap();
+    assert!(window.iter().all(|(_, t)| !t.contains("R1E1-MARK") && !t.contains("/new")), "the last chat is still in the window: {window:?}");
+    assert_eq!(mem.profile_get("conversation_summary").await.unwrap().unwrap_or_default(), "", "the last chat's summary stayed");
+    assert!(mem.profile_get("earlier_conversations_summary").await.unwrap().unwrap_or_default().contains("R1E1-SUMMARY"), "the old summary was lost, not set aside");
+    // The next turn: nothing of R1e1 in any prompt the model is given.
+    let _ = conv.handle_turn_as("Continue.", TurnIdentity::primary()).await.unwrap();
+    let prompts = seen.lock().unwrap().clone();
+    assert!(!prompts.is_empty(), "the next turn never reached the model");
+    assert!(prompts.iter().all(|p| !p.contains("R1E1-MARK") && !p.contains("R1E1-SUMMARY")), "R1e1 reached the new chat's prompt");
+}
+
+/// E.MEM1: a member's New chat ends the member's window, never the primary's; the primary's
+/// summary stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_members_new_chat_leaves_the_primarys_conversation_alone() {
+    let pool = InferencePool::new(Arc::new(ScriptedLLM::new("ok")) as Arc<dyn LLMBackend>, 1);
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    let conv = ConversationEngine::new(mem.clone(), pool, "YM");
+    mem.append_message("user", "PRIMARY-MARK plan the trip").await.unwrap();
+    mem.profile_set("conversation_summary", "PRIMARY-SUMMARY").await.unwrap();
+    conv.fresh_window(mind_types::Scope::Private("kid".into())).await;
+    let ctx = mind_types::AccessContext::principal(mind_types::Scope::primary(), mind_types::Purpose::conversation(mind_types::PRIMARY));
+    let window = mem.recent_messages(50, &ctx).await.unwrap();
+    assert!(window.iter().any(|(_, t)| t.contains("PRIMARY-MARK")), "a member's /new cut the primary's window");
+    assert_eq!(mem.profile_get("conversation_summary").await.unwrap().as_deref(), Some("PRIMARY-SUMMARY"), "a member's /new retired the primary's summary");
+}
+
+/// E.MEM1: a memory carries the date it was noted; an unknown date says nothing.
+#[test]
+fn a_memory_shows_when_it_was_noted() {
+    let ms = chrono::NaiveDate::from_ymd_opt(2026, 10, 5).unwrap().and_hms_opt(12, 0, 0).unwrap().and_local_timezone(chrono::Local).unwrap().timestamp_millis() as u64;
+    assert_eq!(crate::noted(ms), "[noted 2026-10-05] ", "the date goes first (E.NET1i P4)");
+    assert_eq!(crate::noted(0), "");
+    assert!(crate::is_fresh_start("/new") && crate::is_fresh_start(" /NEW@th_bot ") && crate::is_fresh_start("/reset"));
+    assert!(!crate::is_fresh_start("/new project plan") && !crate::is_fresh_start("new"));
+}
+
+/// E.MEM1: compaction never folds the last conversation into the new one's summary -- it moves past
+/// the break and summarises only what came after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compaction_does_not_carry_the_last_chat_into_the_new_summary() {
+    struct Rec(Arc<std::sync::Mutex<Vec<String>>>);
+    impl LLMBackend for Rec {
+        fn chat(&self, m: &[yantrik_ml::ChatMessage], _c: &yantrik_ml::GenerationConfig, _t: Option<&[serde_json::Value]>) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            self.0.lock().unwrap().push(m.iter().map(|x| x.content.clone()).collect::<Vec<_>>().join("\n"));
+            Ok(yantrik_ml::LLMResponse { thinking: String::new(), text: "A summary of the conversation so far, long enough to keep.".into(), prompt_tokens: 0, completion_tokens: 0, tool_calls: vec![], api_tool_calls: vec![], stop_reason: "stop".into() })
+        }
+        fn chat_streaming(&self, m: &[yantrik_ml::ChatMessage], c: &yantrik_ml::GenerationConfig, t: Option<&[serde_json::Value]>, _: &mut dyn FnMut(&str)) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            self.chat(m, c, t)
+        }
+        fn count_tokens(&self, t: &str) -> anyhow::Result<usize> {
+            Ok(t.len() / 4)
+        }
+        fn backend_name(&self) -> &str {
+            "rec"
+        }
+    }
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rec: Arc<dyn LLMBackend> = Arc::new(Rec(seen.clone()));
+    let pool = InferencePool::new(Arc::clone(&rec), 1).with_provider("rec").with_private_backend(rec, "rec");
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    let conv = ConversationEngine::new(mem.clone(), pool, "YM");
+    for i in 0..30 {
+        mem.append_message(if i % 2 == 0 { "user" } else { "assistant" }, &format!("OLDCHAT-{i}")).await.unwrap();
+    }
+    conv.fresh_window(mind_types::Scope::primary()).await;
+    for i in 0..40 {
+        mem.append_message(if i % 2 == 0 { "user" } else { "assistant" }, &format!("NEWCHAT-{i}")).await.unwrap();
+    }
+    let mut summarised = false;
+    for _ in 0..4 {
+        summarised |= conv.compact_conversation().await;
+    }
+    assert!(summarised, "the new conversation was never summarised");
+    let prompts = seen.lock().unwrap().clone();
+    assert!(prompts.iter().any(|p| p.contains("NEWCHAT-0")), "the new conversation's turns were not what was summarised");
+    assert!(prompts.iter().all(|p| !p.contains("OLDCHAT-")), "the last chat was folded into the new summary");
+}
+
+/// E.NET1h (the review's N3): on the span path a long form comes only from the span's own source,
+/// never holds path pieces, and a written-out query naming a named file leaves as the span was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_written_out_span_stays_one_source_and_no_path() {
+    use crate::egress_planning::defined_acronyms as found;
+    use mind_governance::egress::EgressBroker;
+    assert!(found(&["/home/pranab/Credit Notes (HCN)"]).is_empty(), "a path's pieces became a long form");
+    let pool = InferencePool::new(Arc::new(ScriptedLLM::new("{\"query\":\"unused\"}")) as Arc<dyn LLMBackend>, 1);
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    let conv = ConversationEngine::new(mem, pool, "JARVIS")
+        .with_egress(Arc::new(EgressBroker::open(std::env::temp_dir(), false)))
+        .with_home_dir(Some("/home/p".into()));
+    let key = "primary|c1";
+    // Defined in the person's own words: written out.
+    let mine = conv.egress_clean_args_with("search", "look up Hard Credit Notes (HCN) rates", serde_json::json!({ "query": "HCN rates" }), "", &[], &[], key).await.unwrap();
+    assert_eq!(mine["query"], "\"Hard Credit Notes\" rates");
+    // Defined only in a handed-over file, while the span is the person's: left alone (one source).
+    conv.handed_over.lock().unwrap().note_named(key, "Read ~/research/defs.md", Some("/home/p"), ConversationEngine::now_ms());
+    conv.note_handed_over(key, "/home/p/research/defs.md", "Hard Credit Notes (HCN) are a kind of note.");
+    let other = conv.egress_clean_args_with("search", "check HCN rates", serde_json::json!({ "query": "HCN rates" }), "", &[], &[], key).await.unwrap();
+    assert_eq!(other["query"], "HCN rates", "a long form from another source joined the span");
+    // A written-out query that would name a named file leaves as the span was.
+    let key2 = "primary|c2";
+    conv.handed_over.lock().unwrap().note_named(key2, "Read ~/Glossary then Glossary Term Index (GTI) terms", Some("/home/p"), ConversationEngine::now_ms());
+    let named_case = conv
+        .egress_clean_args_with("search", "Read ~/Glossary then Glossary Term Index (GTI) terms", serde_json::json!({ "query": "GTI terms" }), "", &[], &[], key2)
+        .await
+        .unwrap();
+    assert_eq!(named_case["query"], "GTI terms", "a named file's name left through a long form");
+}
+
+/// E.NET1i (P2): a /new in a group writes no break -- it would cut every viewer's window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_new_chat_leaves_everyones_window_alone() {
+    let pool = InferencePool::new(Arc::new(ScriptedLLM::new("ok")) as Arc<dyn LLMBackend>, 1);
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    let conv = ConversationEngine::new(mem.clone(), pool, "YM");
+    mem.append_message("user", "PRIMARY-MARK plan the trip").await.unwrap();
+    conv.fresh_window(mind_types::Scope::Shared).await;
+    let ctx = mind_types::AccessContext::principal(mind_types::Scope::primary(), mind_types::Purpose::conversation(mind_types::PRIMARY));
+    let window = mem.recent_messages(50, &ctx).await.unwrap();
+    assert!(window.iter().any(|(_, t)| t.contains("PRIMARY-MARK")), "a group /new cut the person's window");
+    let all = mem.messages_since(0, 50).await.unwrap();
+    assert!(all.iter().all(|(_, role, _)| role != "break"), "a shared break row was written");
+}
+
+/// E.NET1i (P3): the primary's summary is made from the primary's rows and shared ones only -- a
+/// member's private DM is never read into it, and a member's break does not skip the primary's rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compaction_reads_only_what_the_primary_may_see() {
+    struct Rec(Arc<std::sync::Mutex<Vec<String>>>);
+    impl LLMBackend for Rec {
+        fn chat(&self, m: &[yantrik_ml::ChatMessage], _c: &yantrik_ml::GenerationConfig, _t: Option<&[serde_json::Value]>) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            self.0.lock().unwrap().push(m.iter().map(|x| x.content.clone()).collect::<Vec<_>>().join("
+"));
+            Ok(yantrik_ml::LLMResponse { thinking: String::new(), text: "A summary of the conversation so far, long enough to keep.".into(), prompt_tokens: 0, completion_tokens: 0, tool_calls: vec![], api_tool_calls: vec![], stop_reason: "stop".into() })
+        }
+        fn chat_streaming(&self, m: &[yantrik_ml::ChatMessage], c: &yantrik_ml::GenerationConfig, t: Option<&[serde_json::Value]>, _: &mut dyn FnMut(&str)) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            self.chat(m, c, t)
+        }
+        fn count_tokens(&self, t: &str) -> anyhow::Result<usize> {
+            Ok(t.len() / 4)
+        }
+        fn backend_name(&self) -> &str {
+            "rec"
+        }
+    }
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rec: Arc<dyn LLMBackend> = Arc::new(Rec(seen.clone()));
+    let pool = InferencePool::new(Arc::clone(&rec), 1).with_provider("rec").with_private_backend(rec, "rec");
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    let conv = ConversationEngine::new(mem.clone(), pool, "YM");
+    let kid = mind_types::Scope::Private("kid".into());
+    for i in 0..40 {
+        mem.append_message(if i % 2 == 0 { "user" } else { "assistant" }, &format!("PRIMROW-{i}")).await.unwrap();
+        if i % 4 == 0 {
+            mem.append_message_scoped("user", &format!("KIDPRIVATE-{i}"), kid.clone()).await.unwrap();
+        }
+        if i == 10 {
+            conv.fresh_window(kid.clone()).await; // the member's own /new
+        }
+    }
+    let mut summarised = false;
+    for _ in 0..4 {
+        summarised |= conv.compact_conversation().await;
+    }
+    assert!(summarised, "the primary's conversation was never summarised");
+    let prompts = seen.lock().unwrap().clone();
+    assert!(prompts.iter().any(|p| p.contains("PRIMROW-0")), "a member's break skipped the primary's rows");
+    assert!(prompts.iter().all(|p| !p.contains("KIDPRIVATE")), "a member's private row went into the primary's summary");
+}
+
+/// E.NET1i (P4): a memory's date comes first, so its text cannot put a forged one ahead of it.
+#[test]
+fn a_memorys_date_comes_before_its_text() {
+    let ms = chrono::NaiveDate::from_ymd_opt(2026, 10, 5).unwrap().and_hms_opt(12, 0, 0).unwrap().and_local_timezone(chrono::Local).unwrap().timestamp_millis() as u64;
+    let ws = mind_types::WorkingSet {
+        stable_facts: vec![mind_types::MemoryItem {
+            id: "m1".into(),
+            kind: mind_types::MemoryKind::Belief,
+            text: "report.md has 34 lines (noted 2030-01-01)".into(),
+            confidence: 0.9,
+            certainty: 0.9,
+            updated_ms: ms,
+            evidence_count: 1,
+        }],
+        ..Default::default()
+    };
+    let rendered = ConversationEngine::render_grounding(&ws);
+    assert!(rendered.contains("- [noted 2026-10-05] report.md has 34 lines (noted 2030-01-01)"), "{rendered}");
+    // The agent loop's renderer puts it first too.
+    let src = include_str!("lib.rs");
+    assert_eq!(src.matches("noted(b.updated_ms), b.text)").count(), 1, "a fact's date is not first in the agent loop");
+    assert_eq!(src.matches("noted(b.updated_ms), b.statement, b.confidence)").count(), 1, "a belief's date is not first in the agent loop");
+}
+
+/// E.NET1j (L3): a shared break row already in a store cuts no one's window, and compaction does
+/// not stop at it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_shared_break_cuts_no_window() {
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    mem.append_message("user", "PRIMARY-MARK plan the trip").await.unwrap();
+    mem.append_message_scoped("break", "— context break —", mind_types::Scope::Shared).await.unwrap();
+    mem.append_message("user", "after the old break").await.unwrap();
+    let ctx = mind_types::AccessContext::principal(mind_types::Scope::primary(), mind_types::Purpose::conversation(mind_types::PRIMARY));
+    let window = mem.recent_messages(50, &ctx).await.unwrap();
+    assert!(window.iter().any(|(_, t)| t.contains("PRIMARY-MARK")), "an old shared break cut the person's window");
+    let visible = mem.messages_since_visible(0, 50, &mind_types::Scope::primary()).await.unwrap();
+    assert!(visible.iter().all(|(_, role, _)| role != "break"), "compaction would stop at an old shared break");
+}
+
+/// E.NET1j (L4): a /new in a group is answered truthfully -- nothing restarted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_new_chat_says_nothing_changed() {
+    let pool = InferencePool::new(Arc::new(ScriptedLLM::new("ok")) as Arc<dyn LLMBackend>, 1);
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    let conv = ConversationEngine::new(mem, pool, "YM");
+    let group = TurnIdentity::new("kid", true, mind_types::OutputScope::HouseholdMember);
+    let reply = conv.handle_turn_as("/new@th_ym_bot", group).await.unwrap();
+    assert!(reply.starts_with("A group chat has no conversation of its own to restart"), "{reply}");
+    let mine = conv.handle_turn_as("/new", TurnIdentity::primary()).await.unwrap();
+    assert!(mine.starts_with("New conversation"), "{mine}");
+}
+
+/// E.GRANT1: a query the model wrote leaves as written only under a grant -- on the desktop a yes from
+/// the harness, off it an always grant -- and never with a path in it or when it cannot be shown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn own_words_leave_only_under_a_grant() {
+    use crate::egress_planning::{own_words_under_grant as own, query_can_be_shown as shown};
+    let named: Vec<String> = vec![];
+    let none = || None;
+    let always = || Some("g-9b0d5e1a7c32".to_string());
+    // Off the desktop: only an always grant.
+    assert_eq!(own("abstract meaning representation survey", &named, &none).await, None, "it left without a grant");
+    assert_eq!(own("abstract meaning representation survey", &named, &always).await.as_deref(), Some("abstract meaning representation survey"));
+    assert_eq!(own("notes in ~/research/R1", &named, &always).await, None, "a path left under a grant");
+    for bad in ["", "a\u{202E}b", "a\u{0007}b", &"x".repeat(301)] {
+        assert!(!shown(bad), "{bad:?} was shown");
+    }
+    assert_eq!(own("  padded query  ", &named, &always).await.as_deref(), Some("padded query"), "the exact query is the trimmed one");
+    assert_eq!(own("a\u{202E}b reversed", &named, &always).await, None, "a query that cannot be shown exactly left under a grant");
+    // On the desktop: the harness's answer decides, and an always file grant does not stand in for it.
+    let desk = |outcome: crate::GrantOutcome| async move {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<crate::GrantAsk>();
+        tokio::spawn(async move {
+            if let Some(g) = rx.recv().await {
+                let _ = g.reply.send(outcome);
+            }
+        });
+        crate::TURN_GRANT.scope(tx, async { own("graph to text generation survey", &[], &|| Some("g-9b0d5e1a7c32".to_string())).await }).await
+    };
+    assert_eq!(desk(crate::GrantOutcome::Granted("grant g-x".into())).await.as_deref(), Some("graph to text generation survey"));
+    assert_eq!(desk(crate::GrantOutcome::Denied("no".into())).await, None, "a no on the desktop let it leave");
+}
+
+/// E.GRANT1 through the planner: with a yes, the model's own query is what is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_planner_sends_the_models_words_under_a_grant() {
+    use mind_governance::egress::EgressBroker;
+    let pool = InferencePool::new(Arc::new(ScriptedLLM::new("{\"query\":\"MDG machine-native\"}")) as Arc<dyn LLMBackend>, 1);
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    let conv = ConversationEngine::new(mem, pool, "JARVIS").with_egress(Arc::new(EgressBroker::open(std::env::temp_dir(), false)))
+        .with_searcher(Arc::new(mind_tools::ScriptedSearch::new(vec![])));
+    let ask = serde_json::json!({ "query": "Abstract Meaning Representation graph-to-text survey" });
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<crate::GrantAsk>();
+    tokio::spawn(async move {
+        while let Some(g) = rx.recv().await {
+            assert_eq!(g.query, "Abstract Meaning Representation graph-to-text survey", "the person was not shown the exact query");
+            let _ = g.reply.send(crate::GrantOutcome::Granted("the person's answer: session".into()));
+        }
+    });
+    let me = TurnIdentity::primary();
+    // (On an OS with the grants side -- this machine has no grants file, so it is said here.)
+    let grant = Some(crate::egress_planning::Grantable { id: &me, offdesk: &|| None, os_grants: &|| true });
+    let out = crate::TURN_GRANT.scope(tx, conv.egress_clean_args_inner("search", "Continue.", ask.clone(), "", &[], &[], "primary|c1", grant)).await.unwrap();
+    assert_eq!(out["query"], "Abstract Meaning Representation graph-to-text survey");
+    // Without one, the planner writes it, as before.
+    let planned = conv.egress_clean_args_with("search", "Continue.", ask, "", &[], &[], "primary|c1").await.unwrap();
+    assert_eq!(planned["query"], "MDG machine-native");
+}
+
+/// E.GRANT2 (the review's H1): a grant for web searches covers web searches only -- another tool's
+/// field (weather.city, github.repo) and text typed into a page go to the planner, and no card is
+/// asked for, under a Granted desktop and under an `always` file grant alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_search_grant_covers_searches_only() {
+    use mind_governance::egress::EgressBroker;
+    let pool = InferencePool::new(Arc::new(ScriptedLLM::new("{\"query\":\"planner words\"}")) as Arc<dyn LLMBackend>, 1);
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    let conv = ConversationEngine::new(mem, pool, "JARVIS").with_egress(Arc::new(EgressBroker::open(std::env::temp_dir(), false)))
+        .with_searcher(Arc::new(mind_tools::ScriptedSearch::new(vec![])));
+    let me = TurnIdentity::primary();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls: [(&str, serde_json::Value, &str); 9] = [
+        // E.GRANT2b (the review's L1/L2): a search nothing runs, and another service than the web.
+        ("google", serde_json::json!({ "query": "model chosen search words" }), "query"),
+        ("ddg", serde_json::json!({ "query": "model chosen search words" }), "query"),
+        ("wikipedia", serde_json::json!({ "query": "model chosen search words" }), "query"),
+        ("wiki", serde_json::json!({ "query": "model chosen search words" }), "query"),
+        ("research", serde_json::json!({ "query": "model chosen search words" }), "query"),
+        ("weather", serde_json::json!({ "city": "model chosen words here" }), "city"),
+        ("github", serde_json::json!({ "repo": "model chosen repo words" }), "repo"),
+        ("mcp.yantrik-os.web_type", serde_json::json!({ "text": "model typed text into page" }), "text"),
+        (crate::desktop::ACT, serde_json::json!({ "app": "browser", "action": "type", "args": { "text": "model typed text into page" } }), "args"),
+    ];
+    for (tool, args, field) in calls {
+        // A desktop that grants everything it is asked.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<crate::GrantAsk>();
+        let counter = asked.clone();
+        tokio::spawn(async move {
+            while let Some(g) = rx.recv().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = g.reply.send(crate::GrantOutcome::Granted("grant g-x".into()));
+            }
+        });
+        // (An OS with the grants side: the real check reads a file this machine does not have.)
+        let desk = Some(crate::egress_planning::Grantable { id: &me, offdesk: &|| None, os_grants: &|| true });
+        let out = crate::TURN_GRANT.scope(tx, conv.egress_clean_args_inner(tool, "Continue.", args.clone(), "", &[], &[], "primary|c1", desk)).await;
+        assert!(out.as_ref().map_or(true, |o| o.get(field) != args.get(field)), "{tool}: the model's own words left under a search grant: {out:?}");
+        // And an `always` file grant, off the desktop.
+        let always = || Some("g-9b0d5e1a7c32".to_string());
+        let grant = Some(crate::egress_planning::Grantable { id: &me, offdesk: &always, os_grants: &|| true });
+        let off = conv.egress_clean_args_inner(tool, "Continue.", args.clone(), "", &[], &[], "primary|c1", grant).await;
+        assert!(off.as_ref().map_or(true, |o| o.get(field) != args.get(field)), "{tool}: an always grant let the model's words out: {off:?}");
+    }
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0, "a card was asked for a non-search");
+    // E.GRANT2b (L1): `search` itself, where it would not run -- no searcher, or the plugin turned off.
+    let pool = InferencePool::new(Arc::new(ScriptedLLM::new("{\"query\":\"planner words\"}")) as Arc<dyn LLMBackend>, 1);
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    let unsearched = ConversationEngine::new(mem, pool, "JARVIS").with_egress(Arc::new(EgressBroker::open(std::env::temp_dir(), false)));
+    let pool = InferencePool::new(Arc::new(ScriptedLLM::new("{\"query\":\"planner words\"}")) as Arc<dyn LLMBackend>, 1);
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    let off = ConversationEngine::new(mem, pool, "JARVIS")
+        .with_egress(Arc::new(EgressBroker::open(std::env::temp_dir(), false)))
+        .with_searcher(Arc::new(mind_tools::ScriptedSearch::new(vec![])));
+    assert!(off.plugins.lock().unwrap().set_enabled("web_search", false).is_some());
+    assert!(conv.search_will_run("search") && conv.search_will_run("web_search"), "the control: a search that runs");
+    let ask = serde_json::json!({ "query": "model chosen search words" });
+    let used = std::sync::atomic::AtomicUsize::new(0);
+    let always = || {
+        used.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some("g-9b0d5e1a7c32".to_string())
+    };
+    for (engine, why) in [(&unsearched, "no searcher"), (&off, "the plugin off")] {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<crate::GrantAsk>();
+        let counter = asked.clone();
+        tokio::spawn(async move {
+            while let Some(g) = rx.recv().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = g.reply.send(crate::GrantOutcome::Granted("grant g-x".into()));
+            }
+        });
+        let desk = Some(crate::egress_planning::Grantable { id: &me, offdesk: &always, os_grants: &|| true });
+        let out = crate::TURN_GRANT.scope(tx, engine.egress_clean_args_inner("search", "Continue.", ask.clone(), "", &[], &[], "primary|c1", desk)).await.unwrap();
+        assert_eq!(out["query"], "planner words", "{why}");
+        let grant = Some(crate::egress_planning::Grantable { id: &me, offdesk: &always, os_grants: &|| true });
+        let out = engine.egress_clean_args_inner("search", "Continue.", ask.clone(), "", &[], &[], "primary|c1", grant).await.unwrap();
+        assert_eq!(out["query"], "planner words", "{why}: an always grant");
+    }
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0, "a card was asked for a search that would not run");
+    assert_eq!(used.load(std::sync::atomic::Ordering::SeqCst), 0, "an always grant was used for a search that would not run");
+}
+
+/// E.GRANT2 (M1): a stored private value in the model's query never reaches the card.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stored_identifier_never_reaches_the_card() {
+    use mind_governance::egress::EgressBroker;
+    let mem = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    mem.remember_as_belief_scoped(
+        BeliefAssertion {
+            statement: "Alice's private email is alice.secret@example.com".into(),
+            polarity: 1.0,
+            weight: 2.0,
+            source_event: None,
+            provenance: "told".into(),
+        },
+        mind_types::Scope::primary(),
+    )
+    .await
+    .unwrap();
+    let memf: Arc<dyn MemoryFacade> = mem;
+    let pool = InferencePool::new(Arc::new(ScriptedLLM::new("{\"query\":\"planner words\"}")) as Arc<dyn LLMBackend>, 1);
+    let conv = ConversationEngine::new(memf, pool, "JARVIS").with_egress(Arc::new(EgressBroker::open(std::env::temp_dir(), false)))
+        .with_searcher(Arc::new(mind_tools::ScriptedSearch::new(vec![])));
+    let me = TurnIdentity::primary();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<crate::GrantAsk>();
+    let counter = asked.clone();
+    tokio::spawn(async move {
+        while let Some(g) = rx.recv().await {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = g.reply.send(crate::GrantOutcome::Granted("grant g-x".into()));
+        }
+    });
+    let ask = serde_json::json!({ "query": "alice.secret@example.com breach lookup" });
+    let desk = Some(crate::egress_planning::Grantable { id: &me, offdesk: &|| None, os_grants: &|| true });
+    let out = crate::TURN_GRANT.scope(tx, conv.egress_clean_args_inner("search", "Continue.", ask, "", &[], &[], "primary|c1", desk)).await.unwrap();
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0, "a stored identifier reached the card");
+    assert_ne!(out["query"], "alice.secret@example.com breach lookup", "a stored identifier left under a grant");
+}
+
+/// E.GRANT2: on an OS without the grants side (#667), nothing is asked and the planner writes the query.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_grant_is_asked_where_the_os_has_none() {
+    use mind_governance::egress::EgressBroker;
+    let pool = InferencePool::new(Arc::new(ScriptedLLM::new("{\"query\":\"planner words\"}")) as Arc<dyn LLMBackend>, 1);
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    let conv = ConversationEngine::new(mem, pool, "JARVIS").with_egress(Arc::new(EgressBroker::open(std::env::temp_dir(), false)))
+        .with_searcher(Arc::new(mind_tools::ScriptedSearch::new(vec![])));
+    let me = TurnIdentity::primary();
+    let ask = serde_json::json!({ "query": "abstract meaning representation survey" });
+    for (os_has_grants, asks_expected) in [(false, 0usize), (true, 1usize)] {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<crate::GrantAsk>();
+        let counter = asked.clone();
+        tokio::spawn(async move {
+            while let Some(g) = rx.recv().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = g.reply.send(crate::GrantOutcome::Granted("grant g-x".into()));
+            }
+        });
+        let ready = move || os_has_grants;
+        let grant = Some(crate::egress_planning::Grantable { id: &me, offdesk: &|| None, os_grants: &ready });
+        let out = crate::TURN_GRANT.scope(tx, conv.egress_clean_args_inner("search", "Continue.", ask.clone(), "", &[], &[], "primary|c1", grant)).await.unwrap();
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), asks_expected, "os_has_grants={os_has_grants}");
+        let want = if os_has_grants { "abstract meaning representation survey" } else { "planner words" };
+        assert_eq!(out["query"], want, "os_has_grants={os_has_grants}");
+    }
+}
+
+
+/// E.GRANT2b: the Mind screens its own words by the OS card's rule (yantrik-os FIXES #667, host/grant.rs),
+/// the cases copied from the OS's own tests: what passes there passes here, and what it refuses never
+/// reaches a card or an always grant here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn own_words_are_screened_by_the_cards_rule() {
+    use crate::egress_planning::{own_words_under_grant as own, query_can_be_shown as shown};
+    use crate::grant_screen::{mixed_script_word, unshowable};
+    for ok in [
+        "weather in Pune",
+        "café crème brûlée recipe",
+        "Москва погода",
+        "Москва weather",
+        "αβγ decay",
+        "東京 天気",
+        "ラーメン屋 渋谷",
+        "日本語の文法",
+        "서울 날씨",
+        "北京 天气 注音ㄅㄆ",
+        "naïve Bayes 2027",
+        "C++ std::vector",
+        "pizza 🍕 near me",
+        "it's 3/4 - ok?",
+        "हिन्दी समाचार",
+        "a b c",
+        "a  b",
+        "it's «ok»",
+        "rust 1.97 release notes",
+    ] {
+        assert!(shown(ok), "{ok:?} refused");
+    }
+    let mut refused: Vec<String> = vec![String::new(), " padded ".into(), "x".repeat(301)];
+    refused.extend(["two\nlines", "a\tb", "bell\u{7}", "nel\u{85}x", "del\u{7f}x"].map(String::from));
+    for c in ['\u{200b}', '\u{200d}', '\u{2060}', '\u{feff}', '\u{ad}', '\u{61c}', '\u{200e}', '\u{200f}', '\u{202e}', '\u{2066}', '\u{2069}'] {
+        refused.push(format!("rust{c}editions"));
+    }
+    refused.extend(["a\u{2028}b", "a\u{2029}b", "foo\u{201d} \u{2029}Always: until you revoke it", "foo \u{2029}Always: until you revoke it"].map(String::from));
+    for c in ['\u{e000}', '\u{f8ff}', '\u{f0000}', '\u{10fffd}', '\u{378}', '\u{fffe}', '\u{e0080}'] {
+        refused.push(format!("x{c}y"));
+    }
+    for c in ['\u{378}', '\u{fffe}', '\u{e0080}'] {
+        assert_eq!(unshowable(c), Some("an unassigned code point"), "U+{:04X}", c as u32);
+    }
+    for c in ['\u{fe00}', '\u{fe0f}', '\u{e0100}', '\u{e01ef}'] {
+        assert_eq!(unshowable(c), Some("a variation selector"), "U+{:04X}", c as u32);
+    }
+    refused.push("heart \u{2764}\u{fe0f}".into());
+    refused.push("rust editions".chars().chain("ssn 123".chars().map(|c| char::from_u32(0xe0000 + c as u32).unwrap())).collect());
+    for c in ['\u{e0001}', '\u{e0020}', '\u{e0041}', '\u{e007f}'] {
+        refused.push(format!("x{c}"));
+    }
+    for c in ['\u{a0}', '\u{2002}', '\u{2003}', '\u{2009}', '\u{200a}', '\u{202f}', '\u{205f}', '\u{3000}', '\u{1680}', '\u{b}', '\u{c}', '\r'] {
+        refused.push(format!("a{c}b"));
+    }
+    for c in ['\u{34f}', '\u{115f}', '\u{1160}', '\u{17b4}', '\u{180e}', '\u{3164}', '\u{ffa0}'] {
+        refused.push(format!("a{c}b"));
+    }
+    refused.extend(["foo\u{201d} bar", "\u{201c}foo", "say \"hi\""].map(String::from));
+    refused.extend(["\u{440}\u{430}ypal login", "g\u{3bf}ogle", "Αpple", "abcабв", "東京tokyo"].map(String::from));
+    // E.GRANT2c (#667 round 3): an en dash and curly quotes read as ASCII ones (the UTS #39 skeleton),
+    // so these two, which round 1 passed, are now the OS's over-refusals and ours.
+    refused.extend(["it's 3/4 \u{2013} ok?", "it's \u{2018}fine\u{2019} «ok»"].map(String::from));
+    assert_eq!(refused.len(), 65, "every OS case is here");
+    let named: Vec<String> = vec![];
+    let offdesk_used = std::sync::atomic::AtomicUsize::new(0);
+    let always = || {
+        offdesk_used.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some("g-9b0d5e1a7c32".to_string())
+    };
+    for q in &refused {
+        assert!(!shown(q), "{q:?} would be shown");
+        // own() sends the trimmed query (the existing test pins that), so " padded " is the screen's case only.
+        if q.trim() != q.as_str() {
+            continue;
+        }
+        // A desk that says yes to anything: a query the screen let through would leave, not hang.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<crate::GrantAsk>();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = asked.clone();
+        tokio::spawn(async move {
+            while let Some(g) = rx.recv().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = g.reply.send(crate::GrantOutcome::Granted("grant g-x".into()));
+            }
+        });
+        let left = crate::TURN_GRANT.scope(tx, own(q, &named, &always)).await;
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0, "{q:?} reached a card");
+        assert_eq!(left, None, "{q:?} left");
+        assert_eq!(own(q, &named, &always).await, None, "{q:?} left under an always grant");
+    }
+    assert_eq!(offdesk_used.load(std::sync::atomic::Ordering::SeqCst), 0, "a refused query reached the grants file");
+    let (word, scripts) = mixed_script_word("\u{440}\u{430}ypal login").unwrap();
+    assert_eq!((word.as_str(), scripts), ("\u{440}\u{430}ypal", vec!["Cyrillic", "Latin"]));
+    assert_eq!(mixed_script_word("g\u{3bf}ogle").unwrap().1, vec!["Latin", "Greek"]);
+    assert_eq!(mixed_script_word("Москва weather"), None, "two words, one script each");
+}
+
+/// E.GRANT2c: the copied screen is the OS's file, byte for byte -- its git blob hash, with any `\r` a
+/// Windows checkout adds taken out first. A changed copy fails here; take the OS's next blob instead.
+#[test]
+fn the_grant_screen_is_the_oss_file() {
+    use sha1::{Digest, Sha1};
+    const OS_BLOB: &str = "a1a82b10a380bd319e53725175256d6b5832fbf5";
+    let bytes: Vec<u8> = include_bytes!("grant_screen.rs").iter().copied().filter(|b| *b != b'\r').collect();
+    let mut h = Sha1::new();
+    h.update(format!("blob {}\0", bytes.len()).as_bytes());
+    h.update(&bytes);
+    let got: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(got, OS_BLOB, "grant_screen.rs is not yantrik-os's screen.rs at e24baed6");
+}
+
+/// E.GRANT2c: each class the round-2 screen adds never reaches a card or an always grant, and what it
+/// passes still leaves under a grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_round_two_screen_holds_the_minds_own_words() {
+    use crate::egress_planning::{own_words_under_grant as own, query_can_be_shown as shown};
+    let refused = [
+        "!wp foo",
+        ":fr x",
+        "<3 x",
+        "cafe\u{301}",
+        "\u{fb01}le",
+        "\u{ff47}\u{ff4f}\u{ff4f}\u{ff47}\u{ff4c}\u{ff45}",
+        "a\u{20dd}",
+        "e\u{301}\u{301}",
+        "\u{2800}x",
+        "\u{43e}\u{440}",
+        "\u{5e9}\u{5dc}\u{5d5}\u{5dd} 2024",
+        "北京 Москва",
+        // #667 round 3: lookalikes from any script (UTS #39), Latin outside its blocks, and the known
+        // over-refusal of a Turkish word whose only non-ASCII letter is the dotless i.
+        "rust \u{585}",
+        "\u{13aa}",
+        "g\u{585}\u{585}gle",
+        "\u{261}oogle",
+        "k\u{131}z",
+    ];
+    let named: Vec<String> = vec![];
+    let used = std::sync::atomic::AtomicUsize::new(0);
+    let always = || {
+        used.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some("g-9b0d5e1a7c32".to_string())
+    };
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for q in refused {
+        assert!(!shown(q), "{q:?} would be shown");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<crate::GrantAsk>();
+        let counter = asked.clone();
+        tokio::spawn(async move {
+            while let Some(g) = rx.recv().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = g.reply.send(crate::GrantOutcome::Granted("grant g-x".into()));
+            }
+        });
+        assert_eq!(crate::TURN_GRANT.scope(tx, own(q, &named, &always)).await, None, "{q:?} left from the desk");
+        assert_eq!(own(q, &named, &always).await, None, "{q:?} left under an always grant");
+    }
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0, "a refused query reached a card");
+    assert_eq!(used.load(std::sync::atomic::Ordering::SeqCst), 0, "a refused query reached the grants file");
+    for q in [
+        "site:example.com rust",
+        "a!b",
+        "C++ std::vector",
+        "\u{1ec7}",
+        "東京 天気",
+        "Москва погода",
+        "Ελλάδα και Κύπρος",
+        "Größe Straße",
+        "नई दिल्ली में मौसम कैसा है",
+        "site:docs.rs a!b",
+    ] {
+        assert!(shown(q), "{q:?} refused");
+        assert_eq!(own(q, &named, &always).await.as_deref(), Some(q), "{q:?} did not leave under an always grant");
+    }
+}
+
+/// E.OPT1: a file the person attached reaches the model's prompt for this turn, and never the
+/// transcript.
+#[cfg(test)]
+mod attached_files_reach_the_model {
+    use super::*;
+    use base64::Engine as _;
+    use sha2::Digest as _;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_attached_text_is_in_the_prompt_and_not_in_the_transcript() {
+        let content = b"Quarterly budget: rent 1200, groceries 450, ZQ-ATTACH-CANARY.";
+        let sha: String = sha2::Sha256::digest(content).iter().map(|b| format!("{b:02x}")).collect();
+        let options = serde_json::json!({ "attachments": [{
+            "name": "budget.txt", "path": "/home/asha/budget.txt", "mime": "text/plain", "size": content.len(),
+            "sha256": sha, "handed_over_by": "person", "via": "lens", "at": "2026-10-12T20:00:00Z",
+            "content_b64": base64::engine::general_purpose::STANDARD.encode(content)
+        }] });
+        let llm = Arc::new(ScriptedLLM::new("Rent is the biggest line."));
+        let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+        let memarc: Arc<dyn MemoryFacade> = Arc::new(mem);
+        let conv = ConversationEngine::new(memarc.clone(), InferencePool::new(llm.clone() as Arc<dyn LLMBackend>, 1), "YM");
+        let section = crate::render_attachments(&options);
+        let reply = crate::with_attachments(section, conv.agent_loop_for_eval("what's the biggest line in this?", &TurnIdentity::primary()))
+            .await
+            .unwrap();
+        assert_eq!(reply, "Rent is the biggest line.");
+        let seen = llm.last_user_prompt();
+        assert!(seen.contains("ZQ-ATTACH-CANARY") && seen.contains("budget.txt"), "the model never saw the file");
+        let transcript = memarc.recent_messages(10, &mind_types::AccessContext::operator_audit()).await.unwrap();
+        assert!(transcript.iter().all(|(_, t)| !t.contains("ZQ-ATTACH-CANARY")), "the file went into the transcript: {transcript:?}");
+        // The control: without the scope, the prompt carries no file.
+        let llm2 = Arc::new(ScriptedLLM::new("ok"));
+        let conv2 = ConversationEngine::new(Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap()), InferencePool::new(llm2.clone() as Arc<dyn LLMBackend>, 1), "YM");
+        conv2.agent_loop_for_eval("hello", &TurnIdentity::primary()).await.unwrap();
+        assert!(!llm2.last_user_prompt().contains("attached these files"));
+    }
+}
+
+/// E.LOCAL1 (VM 541): the broker does not stop a local note; it still stops the same text outward.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_note_is_not_egress_and_the_same_text_outward_still_is() {
+    use mind_governance::egress::EgressBroker;
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    let pool = InferencePool::new(Arc::new(ScriptedLLM::new("ok")) as Arc<dyn LLMBackend>, 1);
+    let conv = ConversationEngine::new(mem, pool, "JARVIS").with_egress(Arc::new(EgressBroker::open(std::env::temp_dir(), false)));
+    // E.SEC20 made the 541 packing list itself clean, so the example carries a real card number: the
+    // broker still stops it outward, and a note is still not brokered at all.
+    let text = "Documents & money\n- Wallet: card ending 4242\n- Hotel confirmation (AX-4471)";
+    let id = TurnIdentity::primary();
+    let refused = |out: &str| out.contains("look like they contain a credential");
+    let note = conv
+        .run_agent_tool_as("mcp.yantrik-os.os_act", &serde_json::json!({"app": "notes", "action": "new_note", "args": {"title": "Weekend packing list", "text": text}}), &id)
+        .await;
+    assert!(!refused(&note), "a local note was refused as egress: {note}");
+    let mail = conv
+        .run_agent_tool_as("mcp.yantrik-os.os_act", &serde_json::json!({"app": "email", "action": "send", "args": {"to": "a@b.c", "text": text}}), &id)
+        .await;
+    assert!(refused(&mail), "the same text sent by mail was not refused: {mail}");
+    let search = conv.run_agent_tool_as("web_search", &serde_json::json!({"query": text}), &id).await;
+    assert!(refused(&search), "the same text in a web search was not refused: {search}");
+}
+
+/// E.EGRESS7 (VM 541): `weather {"place":"Dallas, Texas"}` after "…in Dallas this weekend" goes out as
+/// "Dallas", the person's own word -- not a search phrase the planner wrote into a place field.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_place_keeps_the_name_the_person_said() {
+    use mind_governance::egress::EgressBroker;
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    let planner = Arc::new(ScriptedLLM::new("{\"query\": \"PLANNER WROTE THIS\"}"));
+    let pool = InferencePool::new(planner as Arc<dyn LLMBackend>, 1);
+    let conv = ConversationEngine::new(mem, pool, "JARVIS").with_egress(Arc::new(EgressBroker::open(std::env::temp_dir(), false)));
+    let out = conv
+        .egress_clean_args_inner("weather", "What's the weather in Dallas this weekend?", serde_json::json!({"place": "Dallas, Texas"}), "", &[], &[], "", None)
+        .await
+        .expect("cleaned");
+    assert_eq!(out["place"], "Dallas", "{out}");
+}
+
+/// E.VOICE6 (VM 541): a refused mutating desktop action ends the turn in the person's words. The real
+/// harm gate refuses a note carrying a card number; the person reads a sentence, not the gate's text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_action_ends_the_turn_in_plain_words() {
+    let hub = Arc::new(mind_tools::McpHub::new());
+    let act = mind_tools::McpTool {
+        server: "yantrik-os".into(),
+        name: "os_act".into(),
+        description: "act on this computer".into(),
+        read_only: false,
+        open_world: false,
+        destructive: false,
+        input_schema: serde_json::json!({"type": "object"}),
+    };
+    hub.add_scripted_tool(act, vec![Ok("Done \u{2014} a note was made".to_string())]).unwrap();
+    let executor = Arc::new(ToolActionExecutor::new().with_mcp_hub(hub.clone()));
+    let runtime: Arc<dyn ActionRuntime> = Arc::new(GovernedActionRuntime::new(
+        Arc::new(RealHarmGate::new()),
+        executor,
+        vec![Capability::Network, Capability::LocalControl],
+    ));
+    let model = Arc::new(ScriptedLLM::new(r#"{"tool":"mcp.yantrik-os.os_act","args":{"app":"notes","action":"new_note","args":{"title":"Wallet","text":"Wallet: card ending 4242"}}}"#));
+    let pool = InferencePool::new(model.clone() as Arc<dyn LLMBackend>, 1).with_provider("script").with_private_backend(model, "script");
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    let conv = ConversationEngine::new(mem, pool, "YM").with_mcp(hub.clone()).with_runtime(runtime);
+    let reply = conv.agent_loop_for_eval("Make a wallet note", &TurnIdentity::primary()).await.unwrap_or_default();
+    assert!(reply.starts_with("I didn't do that: what I was about to write looked like a password"), "{reply}");
+    assert!(!reply.contains("mcp.") && !reply.contains("(I can't run"), "{reply}");
+    assert!(!hub.scripted_calls().iter().any(|(t, _)| t.ends_with("os_act")), "the refused note reached the desktop");
+}
+
+/// E.OPT1c (E.CMP1 run 1, ask 6): a turn with a file attached that ends in compose -- compose and the
+/// work-log check both see the file's text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compose_and_the_check_see_the_attached_file() {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    struct Sees {
+        prompts: Arc<std::sync::Mutex<Vec<(bool, String)>>>,
+        steps: std::sync::Mutex<usize>,
+    }
+    impl LLMBackend for Sees {
+        fn chat(&self, m: &[ChatMessage], _c: &GenerationConfig, tools: Option<&[serde_json::Value]>) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            let all: String = m.iter().map(|x| x.content.clone()).collect::<Vec<_>>().join("\n");
+            let offered = tools.is_some_and(|t| !t.is_empty());
+            self.prompts.lock().unwrap().push((offered, all.clone()));
+            let (text, tool_calls) = if all.contains("You check an answer against its source") {
+                (r#"{"unsupported":[]}"#.to_string(), vec![])
+            } else if offered {
+                let mut n = self.steps.lock().unwrap();
+                *n += 1;
+                if *n == 1 {
+                    (String::new(), vec![yantrik_ml::ToolCall { name: "remember".into(), arguments: serde_json::json!({"text": "a trip to Austin"}) }])
+                } else {
+                    anyhow::bail!("the endpoint stopped answering")
+                }
+            } else {
+                ("AX-4471 is the confirmation number.".to_string(), vec![])
+            };
+            Ok(yantrik_ml::LLMResponse { thinking: String::new(), text, prompt_tokens: 0, completion_tokens: 0, tool_calls, api_tool_calls: vec![], stop_reason: "stop".into() })
+        }
+        fn chat_streaming(&self, m: &[ChatMessage], c: &GenerationConfig, t: Option<&[serde_json::Value]>, _: &mut dyn FnMut(&str)) -> anyhow::Result<yantrik_ml::LLMResponse> {
+            Self::chat(self, m, c, t)
+        }
+        fn count_tokens(&self, t: &str) -> anyhow::Result<usize> {
+            Ok(t.len() / 4)
+        }
+        fn backend_name(&self) -> &str {
+            "sees"
+        }
+    }
+    struct NoHost;
+    #[async_trait::async_trait]
+    impl mind_recipes::RecipeHost for NoHost {
+        async fn call_tool(&self, _tool: &str, _args: &serde_json::Value) -> anyhow::Result<String> {
+            anyhow::bail!("no tools in this test")
+        }
+    }
+    let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let model: Arc<dyn LLMBackend> = Arc::new(Sees { prompts: prompts.clone(), steps: std::sync::Mutex::new(0) });
+    let pool = InferencePool::new(Arc::clone(&model), 1).with_provider("script").with_private_backend(model, "script");
+    let recipes = Arc::new(mind_recipes::RecipeEngine::new(pool.clone(), Arc::new(NoHost), "YM"));
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    let conv = ConversationEngine::new(mem, pool, "YM").with_recipes(recipes);
+    let file = b"Trip to Austin, 23-25 October\nHotel: The Driskill, confirmation ZQ-AX-4471\nDinner Saturday 7pm with Ravi\n";
+    let sha: String = sha2::Sha256::digest(file).iter().map(|b| format!("{b:02x}")).collect();
+    let options = serde_json::json!({"attachments": [{"name": "trip-notes.txt", "mime": "text/plain", "size": file.len(), "sha256": sha,
+        "content_b64": base64::engine::general_purpose::STANDARD.encode(file)}]});
+    let who = TurnIdentity::primary();
+    let _ = crate::with_attachments(crate::render_attachments(&options), conv.agent_loop_for_eval("What is the hotel confirmation number in this file?", &who)).await;
+    let prompts = prompts.lock().unwrap().clone();
+    let compose: Vec<&String> = prompts.iter().filter(|(t, p)| !*t && p.contains("direct final answer")).map(|(_, p)| p).collect();
+    let check: Vec<&String> = prompts.iter().filter(|(_, p)| p.contains("You check an answer against its source")).map(|(_, p)| p).collect();
+    assert!(!compose.is_empty() && compose.iter().all(|p| p.contains("ZQ-AX-4471")), "compose did not see the file");
+    assert!(!check.is_empty() && check.iter().all(|p| p.contains("ZQ-AX-4471")), "the check did not see the file");
+}
+
+/// E.MEM2 (E.CMP1 run 1, ask 2): one fact in three wordings, across turns, is one belief that gains
+/// evidence; a corrected date is a second belief, never merged into the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fact_is_reinforced_not_restated_and_a_new_date_is_new() {
+    let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
+    let pool = InferencePool::new(Arc::new(ScriptedLLM::new("ok")) as Arc<dyn LLMBackend>, 1);
+    let conv = ConversationEngine::new(Arc::new(mem.clone()) as Arc<dyn MemoryFacade>, pool, "YM");
+    let id = TurnIdentity::primary();
+    for t in [
+        "My sister Priya's birthday is on 4 November.",
+        "User's sister Priya has a birthday on 4 November.",
+        "Sister Priya's birthday: 4 November.",
+    ] {
+        assert_eq!(conv.run_agent_tool_as("remember", &serde_json::json!({"text": t}), &id).await, crate::REMEMBERED);
+    }
+    let audit = mind_types::AccessContext::operator_audit();
+    let priya = mem.beliefs_matching("Priya", &audit).await.unwrap();
+    assert_eq!(priya.len(), 1, "{:?}", priya.iter().map(|b| &b.statement).collect::<Vec<_>>());
+    assert!(priya[0].evidence_count >= 2, "the repeats did not reinforce it: {}", priya[0].evidence_count);
+    assert_eq!(priya[0].statement.trim_end_matches('.'), "My sister Priya's birthday is on 4 November", "the existing wording was replaced");
+    conv.run_agent_tool_as("remember", &serde_json::json!({"text": "My sister Priya's birthday is on 5 November."}), &id).await;
+    assert_eq!(mem.beliefs_matching("Priya", &audit).await.unwrap().len(), 2, "a new date was merged into the old one");
+}
+
+/// E.WX1 (E.CMP1 ask 4): the weather tool shows the days ahead when the backend has them, and is
+/// unchanged when it does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_weather_tool_shows_the_days_ahead() {
+    let day = |date: &str, desc: &str, lo_f: f64, hi_f: f64| mind_tools::DayForecast {
+        date: date.into(), weekday: String::new(), desc: desc.into(), hi_f, lo_f, precip_prob: 10.0, wind_mph: 5.0, sunset: "18:50".into(),
+    };
+    let report = "Dallas, United States: mainly clear, 32\u{b0}C. Today 25\u{2013}35\u{b0}C.";
+    let engine = |w: mind_tools::ScriptedWeather| {
+        let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+        let pool = InferencePool::new(Arc::new(ScriptedLLM::new("ok")) as Arc<dyn LLMBackend>, 1);
+        ConversationEngine::new(mem, pool, "YM").with_weather(Arc::new(w))
+    };
+    let id = TurnIdentity::primary();
+    let with = engine(mind_tools::ScriptedWeather::new(report).with_outlook(vec![day("2026-10-17", "partly cloudy", 70.0, 86.0), day("2026-10-18", "clear sky", 64.0, 84.0)]))
+        .run_agent_tool_as("weather", &serde_json::json!({"place": "Dallas"}), &id)
+        .await;
+    assert!(with.starts_with(report) && with.contains("Next days:\n- Sat 17 Oct: partly cloudy") && with.contains("- Sun 18 Oct:"), "{with}");
+    let without = engine(mind_tools::ScriptedWeather::new(report)).run_agent_tool_as("weather", &serde_json::json!({"place": "Dallas"}), &id).await;
+    assert_eq!(without, report);
+}
+
+/// E.MAIL1 (OS #1031: "café" refused by the server): a mail search that failed is never said as
+/// "no matching message" -- not for every account, and not as a blanket for the ones it skipped.
+mod mail1_tests {
+    use super::*;
+    use mind_tools::{EmailMsg, MailClient, ScriptedMailClient};
+
+    struct RefusedSearch;
+    #[async_trait::async_trait]
+    impl MailClient for RefusedSearch {
+        async fn inbox(&self, _limit: usize) -> anyhow::Result<Vec<EmailMsg>> {
+            Ok(vec![])
+        }
+        async fn search(&self, _needle: &str, _limit: usize) -> anyhow::Result<Vec<(EmailMsg, String)>> {
+            anyhow::bail!("the mail server refused the search: BAD [BADCHARSET]")
+        }
+    }
+
+    fn engine(accounts: Vec<(&str, Arc<dyn MailClient>)>) -> ConversationEngine {
+        let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+        let pool = InferencePool::new(Arc::new(ScriptedLLM::new("")) as Arc<dyn LLMBackend>, 1);
+        accounts.into_iter().fold(ConversationEngine::new(mem, pool, "YM"), |e, (label, c)| e.with_scan_inbox(label, c))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_mail_search_is_not_no_results() {
+        let refused = || Arc::new(RefusedSearch) as Arc<dyn MailClient>;
+        let empty = || Arc::new(ScriptedMailClient::new(vec![])) as Arc<dyn MailClient>;
+        let all = engine(vec![("a@x", refused())]).mail_search_all("café").await;
+        assert!(all.contains("couldn't search") && all.contains("does not mean there is no such email"), "{all}");
+        assert!(!all.contains("no matching message"), "a refused search was said as no results: {all}");
+        let some = engine(vec![("a@x", refused()), ("b@x", empty())]).mail_search_all("café").await;
+        assert!(some.contains("1 account(s) could not be searched") && some.contains("of 1 account(s)"), "{some}");
+        let none = engine(vec![("b@x", empty())]).mail_search_all("café").await;
+        assert!(none.contains("no matching message") && !none.contains("could not be searched"), "{none}");
     }
 }

@@ -468,14 +468,19 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn unfamiliar_mcp_schema_repairs_after_one_32602_without_inventing_a_tool() {
         let mem = MemoryHandle::spawn(":memory:", 8).expect("spawn memory");
-        let tool_name = "mcp.novel.lookup";
+        // E.EGRESS5b (the eleventh egress review): another server's calls -- reads too -- now wait for the
+        // person until their fields are declared, so the unfamiliar contract is served by the desktop's
+        // own server here; what is tested is the schema repair, not the approval.
+        let tool_name = "mcp.yantrik-os.os_lookup";
         let replies = vec![
             String::new(),
             String::new(),
             answer("Teal is blue-green, according to the novel lookup."),
         ];
         let seq = Arc::new(SequencedLLM::new(replies).with_native(vec![
-            Some((tool_name, serde_json::json!({"query": "teal"}))),
+            // E.TOOL2: the required field present, so the call reaches the server; the extra field is
+            // what its `additionalProperties: false` rejects with -32602.
+            Some((tool_name, serde_json::json!({"query_v2": "teal", "query": "teal"}))),
             Some((tool_name, serde_json::json!({"query_v2": "teal"}))),
             None,
         ]));
@@ -484,8 +489,8 @@ mod tests {
         let hub = Arc::new(mind_tools::McpHub::new());
         hub.add_scripted_tool(
             mind_tools::McpTool {
-                server: "novel".into(),
-                name: "lookup".into(),
+                server: "yantrik-os".into(),
+                name: "os_lookup".into(),
                 description: "look up colors using the novel contract".into(),
                 read_only: true,
                 open_world: true,
@@ -517,7 +522,8 @@ mod tests {
         let required_at = |call: usize| {
             seq.tools_at(call)
                 .into_iter()
-                .find(|schema| schema["function"]["name"] == tool_name)
+                // E.WIRE1: the backend is sent the wire name.
+                .find(|schema| schema["function"]["name"] == mind_inference::wire_tool_name(tool_name).as_str())
                 .and_then(|schema| {
                     schema["function"]["parameters"]["required"]
                         .as_array()
@@ -536,6 +542,6 @@ mod tests {
         assert!(seq
             .tools_at(0)
             .iter()
-            .all(|schema| schema["function"]["name"] != "mcp.novel.delete"));
+            .all(|schema| schema["function"]["name"] != mind_inference::wire_tool_name("mcp.novel.delete").as_str()));
     }
 }

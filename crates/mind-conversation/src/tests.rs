@@ -17930,3 +17930,43 @@ mod unreachable_model_is_named {
         assert!(reply.contains("Connection refused"), "the cause is missing: {reply}");
     }
 }
+
+/// #67: a fetch passes without the planner only when it is a listed address (normalised) or the
+/// bare root of a listed host; everything else on that host, or any other host, does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fetch_of_a_listed_address_passes_and_nothing_wider_does() {
+    use mind_governance::egress::EgressBroker;
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    let pool = InferencePool::new(
+        Arc::new(ScriptedLLM::new(r#"{"url":"https://google.com/search?q=mangled"}"#))
+            as Arc<dyn LLMBackend>,
+        1,
+    );
+    let broker = Arc::new(EgressBroker::open(std::env::temp_dir(), false));
+    let conv = ConversationEngine::new(mem, pool, "JARVIS").with_egress(broker);
+    let prov = "1. HN — https://news.ycombinator.com/item?id=1\n2. Q — https://www.Example.com/a/b?x=1#top\n";
+    let go = |u: &str| serde_json::json!({ "url": u });
+    let passes = |u: &'static str| {
+        let conv = &conv;
+        async move {
+            let a = go(u);
+            conv.egress_clean_args("web_fetch", "read the top story", a.clone(), prov).await == Some(a)
+        }
+    };
+    // passes
+    assert!(passes("https://news.ycombinator.com/").await, "bare root of a listed host");
+    assert!(passes("https://news.ycombinator.com").await, "bare root, no slash");
+    assert!(passes("https://news.ycombinator.com/item?id=1").await, "exact listed URL with query");
+    assert!(passes("https://example.com/a/b/?x=1").await, "normalised: www, case, slash, fragment");
+    assert!(passes("https://example.com:443/").await, "default port on a root");
+    // refused (must not pass through unchanged)
+    assert!(!passes("https://news.ycombinator.com/newest").await, "same host, other path");
+    assert!(!passes("https://news.ycombinator.com/?q=secret").await, "root plus a query");
+    assert!(!passes("https://news.ycombinator.com/item?id=1&q=secret").await, "listed plus a query");
+    assert!(!passes("https://news.ycombinator.com/#secret").await, "root plus a fragment");
+    assert!(!passes("https://news.ycombinator.com.evil.org/").await, "lookalike host");
+    assert!(!passes("https://evil.org/").await, "unlisted host");
+    assert!(!passes("https://news.ycombinator.com@evil.org/").await, "userinfo trick");
+    assert!(!passes("https://evil.org@news.ycombinator.com/").await, "userinfo on listed host");
+    assert!(!passes("https://news.ycombinator.com:8443/").await, "port trick");
+}

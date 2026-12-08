@@ -17930,3 +17930,30 @@ mod unreachable_model_is_named {
         assert!(reply.contains("Connection refused"), "the cause is missing: {reply}");
     }
 }
+
+/// #67: a search result lists a page; the fetch of that site's root (listed by host) goes out
+/// without the planner, and an unlisted host is still not passed through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fetch_of_a_listed_host_passes_but_an_unlisted_host_does_not() {
+    use mind_governance::egress::EgressBroker;
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    let pool = InferencePool::new(
+        Arc::new(ScriptedLLM::new(r#"{"url":"https://google.com/search?q=mangled"}"#))
+            as Arc<dyn LLMBackend>,
+        1,
+    );
+    let broker = Arc::new(EgressBroker::open(std::env::temp_dir(), false));
+    let conv = ConversationEngine::new(mem, pool, "JARVIS").with_egress(broker);
+    let prov = "1. Hacker News — https://news.ycombinator.com/item?id=1\n";
+    let root = serde_json::json!({ "url": "https://news.ycombinator.com/" });
+    let kept = conv
+        .egress_clean_args("web_fetch", "read the top story on Hacker News", root.clone(), prov)
+        .await
+        .unwrap();
+    assert_eq!(kept, root, "a listed host must dispatch as chosen");
+    let other = serde_json::json!({ "url": "https://evil.example.org/" });
+    let out = conv
+        .egress_clean_args("web_fetch", "read the top story", other.clone(), prov)
+        .await;
+    assert_ne!(out, Some(other), "an unlisted host must not pass through");
+}

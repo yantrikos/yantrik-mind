@@ -14,6 +14,31 @@ use super::{ConversationEngine, TurnIdentity};
 /// contiguous 7–15 digit numbers (phone / account / card, unseparated), and long (≥16-char)
 /// alphanumeric tokens that mix letters and digits (ids/keys). Deliberately misses separated phone
 /// numbers, names, and dates — those are low precision and are clean planning's job.
+/// The lowercase host of an http(s) URL, or None.
+fn http_host(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let auth = rest.split(['/', '?', '#']).next()?;
+    let auth = auth.rsplit('@').next()?;
+    let host = auth.split(':').next()?.trim().to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
+    (host.contains('.') || host == "localhost").then_some(host)
+}
+
+/// True when `url`'s host is the host of some http(s) address listed in `text` (the person's
+/// words, or this turn's results). An unlisted host never matches.
+fn url_host_listed(url: &str, text: &str) -> bool {
+    let Some(want) = http_host(url) else { return false };
+    text.match_indices("http").any(|(i, _)| {
+        let tail = &text[i..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']'))
+            .unwrap_or(tail.len());
+        http_host(&tail[..end]) == Some(want.clone())
+    })
+}
+
 pub(crate) fn distinctive_pii(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for raw in text.split(|c: char| {
@@ -143,7 +168,10 @@ impl ConversationEngine {
         // from the user's request, which the clean planner CAN see, so it does its job there.
         if matches!(tool, "web_fetch" | "fetch" | "web") {
             if let Some(url) = grounded.get("url").and_then(|u| u.as_str()) {
-                if !url.is_empty() && (user_text.contains(url) || external_provenance.contains(url))
+                if !url.is_empty() && (user_text.contains(url)
+                        || external_provenance.contains(url)
+                        || url_host_listed(url, user_text)
+                        || url_host_listed(url, external_provenance))
                 {
                     return Some(grounded);
                 }

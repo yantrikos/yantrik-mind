@@ -14,29 +14,72 @@ use super::{ConversationEngine, TurnIdentity};
 /// contiguous 7–15 digit numbers (phone / account / card, unseparated), and long (≥16-char)
 /// alphanumeric tokens that mix letters and digits (ids/keys). Deliberately misses separated phone
 /// numbers, names, and dates — those are low precision and are clean planning's job.
-/// The lowercase host of an http(s) URL, or None.
-fn http_host(url: &str) -> Option<String> {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))?;
-    let auth = rest.split(['/', '?', '#']).next()?;
-    let auth = auth.rsplit('@').next()?;
-    let host = auth.split(':').next()?.trim().to_ascii_lowercase();
+/// An http(s) URL split for guard matching: (scheme, host, non-default port, path, query).
+/// None for anything with userinfo, a bad port, or a non-http(s) scheme. The fragment is dropped,
+/// the scheme and host are lower-cased, a leading `www.` and the default port are dropped, and a
+/// trailing `/` on the path is dropped (so the bare root has an empty path).
+type ParsedUrl = (String, String, Option<u16>, String, Option<String>);
+
+fn parse_http(url: &str) -> Option<ParsedUrl> {
+    let url = url.split('#').next()?;
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default = match scheme.as_str() {
+        "https" => 443u16,
+        "http" => 80u16,
+        _ => return None,
+    };
+    let (auth_path, query) = match rest.split_once('?') {
+        Some((a, q)) => (a, Some(q.to_string())),
+        None => (rest, None),
+    };
+    let (auth, path) = match auth_path.find('/') {
+        Some(i) => (&auth_path[..i], &auth_path[i..]),
+        None => (auth_path, ""),
+    };
+    if auth.contains('@') || auth.is_empty() {
+        return None;
+    }
+    let (host, port) = match auth.split_once(':') {
+        Some((h, p)) => (h, Some(p.parse::<u16>().ok()?)),
+        None => (auth, None),
+    };
+    let host = host.to_ascii_lowercase();
     let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
-    (host.contains('.') || host == "localhost").then_some(host)
+    if host.is_empty() || !host.contains('.') {
+        return None;
+    }
+    let port = port.filter(|p| *p != default);
+    let path = path.strip_suffix('/').unwrap_or(path).to_string();
+    Some((scheme, host, port, path, query))
 }
 
-/// True when `url`'s host is the host of some http(s) address listed in `text` (the person's
-/// words, or this turn's results). An unlisted host never matches.
-fn url_host_listed(url: &str, text: &str) -> bool {
-    let Some(want) = http_host(url) else { return false };
-    text.match_indices("http").any(|(i, _)| {
-        let tail = &text[i..];
-        let end = tail
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']'))
-            .unwrap_or(tail.len());
-        http_host(&tail[..end]) == Some(want.clone())
-    })
+/// Every http(s) address written in `text`, parsed.
+fn listed_urls(text: &str) -> Vec<ParsedUrl> {
+    text.match_indices("http")
+        .filter_map(|(i, _)| {
+            let tail = &text[i..];
+            let end = tail
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']'))
+                .unwrap_or(tail.len());
+            let raw = tail[..end].trim_end_matches(['.', ',', ';', ':', '!']);
+            parse_http(raw)
+        })
+        .collect()
+}
+
+/// True when `url` may be fetched without the planner: it equals a listed address after
+/// normalising (path and query otherwise identical), or it is the BARE ROOT of a listed host
+/// (empty or `/` path, no query, no fragment — it carries no data). Same host with another path
+/// or an added query, a lookalike host, userinfo, or another port never match.
+fn url_listed(url: &str, text: &str) -> bool {
+    let Some(want) = parse_http(url) else { return false };
+    let listed = listed_urls(text);
+    if listed.iter().any(|l| *l == want) {
+        return true;
+    }
+    let bare_root = want.3.is_empty() && want.4.is_none() && !url.contains('#');
+    bare_root && listed.iter().any(|l| l.0 == want.0 && l.1 == want.1 && l.2 == want.2)
 }
 
 pub(crate) fn distinctive_pii(text: &str) -> Vec<String> {
@@ -170,8 +213,8 @@ impl ConversationEngine {
             if let Some(url) = grounded.get("url").and_then(|u| u.as_str()) {
                 if !url.is_empty() && (user_text.contains(url)
                         || external_provenance.contains(url)
-                        || url_host_listed(url, user_text)
-                        || url_host_listed(url, external_provenance))
+                        || url_listed(url, user_text)
+                        || url_listed(url, external_provenance))
                 {
                     return Some(grounded);
                 }

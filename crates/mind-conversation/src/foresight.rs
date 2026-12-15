@@ -841,7 +841,7 @@ THE PERSON YOU ARE ADVISING (make the recommendation personal to THEM, not to an
             .ok()
             .flatten()
             .unwrap_or_default();
-        let is_self = matches!(s.as_str(), "me" | "myself" | "i" | "user" | "alexis")
+        let is_self = matches!(s.as_str(), "me" | "myself" | "i" | "user")
             || (!name.is_empty() && s == name.to_lowercase());
         let mut ctx = String::new();
         if is_self {

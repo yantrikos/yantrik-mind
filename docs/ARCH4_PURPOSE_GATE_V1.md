@@ -71,7 +71,7 @@ isolation survives grants. Plus the pure-policy suite in `mind-types::purpose::t
 - The sensitivity classifier is a conservative lexicon (over-classifying only narrows background
   lanes); explicit `set_belief_sensitivity` is the correction path. Facts *about* a person stored
   by someone else are owned by the storer — per-fact subject tagging ("about Alice, stored by
-  Pranab") is future work, deliberately excluded so CONNECT survives v1.
+  the owner") is future work, deliberately excluded so CONNECT survives v1.
 - The turn's purpose is minted by the channel (`handle_turn_as`), not chosen by the model — the
   model cannot re-declare a purpose mid-turn; the `memory_recall` tool inherits the turn context.
 

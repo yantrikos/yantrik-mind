@@ -98,7 +98,7 @@ export PATH="/usr/local/bin:/root/.cargo/bin:$PATH"
 echo "=========================================================="
 echo "$(date -u +%FT%TZ) self-build tick start"
 
-# QUOTA GUARD: only the Claude builder shares Pranab's Max subscription. Codex and Qwen have their
+# QUOTA GUARD: only the Claude builder shares the owner's Max subscription. Codex and Qwen have their
 # own auth/budget paths and must not dereference an absent Claude token. Runs BEFORE the goal pop,
 # so nothing is consumed; cron retries in 6h.
 if [ "${YM_BUILDER:-claude}" = "claude" ]; then

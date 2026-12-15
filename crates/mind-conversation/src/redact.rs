@@ -140,10 +140,10 @@ mod tests {
     #[test]
     fn streams_mask_personal_values_to_shape() {
         let s =
-            redact_stream("recalled brishti.sarkar@gmail.com and called 5551234567 for the order");
-        assert!(!s.contains("brishti.sarkar@gmail.com"), "{s}");
+            redact_stream("recalled sam.rivera@example.com and called 5551234567 for the order");
+        assert!(!s.contains("sam.rivera@example.com"), "{s}");
         assert!(
-            s.contains("b•••@•••.com"),
+            s.contains("s•••@•••.com"),
             "recognisable shape survives: {s}"
         );
         assert!(!s.contains("5551234567"), "{s}");
@@ -178,9 +178,9 @@ mod tests {
     #[test]
     fn answers_keep_personal_values() {
         let s = redact_answer(
-            "Brishti's email is brishti.sarkar@gmail.com and the order line is 5551234567.",
+            "Charlie's email is sam.rivera@example.com and the order line is 5551234567.",
         );
-        assert!(s.contains("brishti.sarkar@gmail.com"), "{s}");
+        assert!(s.contains("sam.rivera@example.com"), "{s}");
         assert!(s.contains("5551234567"), "{s}");
     }
 

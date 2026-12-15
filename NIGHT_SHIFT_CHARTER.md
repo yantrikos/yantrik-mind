@@ -56,13 +56,13 @@ leaks family context to cloud providers and that stops in week one.
 
 ## The 30-day plan (against the REAL calendar)
 
-Forcing functions: **Rath Yatra D+10 (Jul 16) · Brishti's birthday D+17 (Jul 23) · Branson D+18–21 (Jul 24–27)**
+Forcing functions: **a festival D+10 · a family birthday D+17 · a family trip D+18–21**
 
 - **D1–2 — walls + baseline.** Privacy facade (scope enum at the inference chokepoint, private hard-block). Regret log ON — the baseline week measures preventable-asks BEFORE the kernel can prevent anything (untreated baseline, then show the curve drop).
 - **D2–4 — the two new objects.** ActionPacket + FutureNode types; seed FutureNodes from existing festival/trip/event ledgers.
-- **D4–8 — Night Shift compiler v0 + FestivalOps.** First emissary ships the **Rath Yatra packet set** (readiness checklist · logistics+weather+fallback · child-story for Aadrisha + family-message draft via scaffold/fill) with 2 days of slack before the festival. Done board renders. One-tap buttons live.
+- **D4–8 — Night Shift compiler v0 + FestivalOps.** First emissary ships the **Rath Yatra packet set** (readiness checklist · logistics+weather+fallback · child-story + family-message draft via scaffold/fill) with 2 days of slack before the festival. Done board renders. One-tap buttons live.
 - **D10–17 — BirthdayOps.** Gift packets fueled by the taste model (8,411 analyzed photos + gift intel), card draft grounded in stored memories only, low-stress plan options, confirmation-ready cart.
-- **D17–18 — TripOps + the twin's birth certificate.** Branson packets (packing personalized to family+weather, docs, route, rain alternatives, child items, night-before + return checklists). The cross-event insight — *"the trip starts the day after the birthday; reject birthday plans that create packing stress"* — is the first output no single-event system could produce. That collision IS the world twin being born.
+- **D17–18 — TripOps + the twin's birth certificate.** Denver packets (packing personalized to family+weather, docs, route, rain alternatives, child items, night-before + return checklists). The cross-event insight — *"the trip starts the day after the birthday; reject birthday plans that create packing stress"* — is the first output no single-event system could produce. That collision IS the world twin being born.
 - **D19–30 — the loops close.** Regret replay grades all three operations. First regret-cluster auto-derived self-build goal flows into the (already proven) build loop. Treasury report. Curves rendered.
 
 ## Pre-registered success metrics (kill criteria culture)

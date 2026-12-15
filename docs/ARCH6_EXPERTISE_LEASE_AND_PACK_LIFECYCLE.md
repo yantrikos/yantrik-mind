@@ -387,7 +387,7 @@ each constitution is up to 1500 tokens, `CONSTITUTION_TOKEN_BUDGET`), mind-memor
 <id> [--standing|--turn]`, `ym leases`, release at the end of `ConversationEngine::turn`
 `cognitive.rs:596`, expiry sweep on the poll loop next to the other `last_*` cursors). Every grant
 and release is a recorder event with the router's ranked list attached. Product decision for
-Pranab (§G): auto-lease from the router on day one, or standing leases only until P.3's kill
+the owner (§G): auto-lease from the router on day one, or standing leases only until P.3's kill
 criterion is met — recommendation: the latter for one week. Tests: (a) attach-harm control —
 a pinned corpus of ≥ 20 household questions unrelated to any pack answers identically with the
 library mounted vs empty (the `control_when_mounted.py` pattern, moved into `mind-evals`);
@@ -517,7 +517,7 @@ join key so a re-sealed pack can never inherit its predecessor's evidence.
 
 ## G. Residuals, non-goals, decisions owed
 
-**Decisions for Pranab before P.4:** (1) auto-lease from the router on day one vs standing leases
+**Decisions for the owner before P.4:** (1) auto-lease from the router on day one vs standing leases
 only until P.3's criterion is met (recommendation: standing only for one week); (2) the per-turn
 lease cap (recommendation: 2); (3) where the library lives (`YM_PACK_LIBRARY`, default beside the
 state dir) and whether marketplace search (`client/yantrik_pack_client.py:98`) is a P.3 source or

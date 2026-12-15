@@ -10,7 +10,7 @@ command is recorded as the owner doing something.
 
 Two harms follow, both observed on staging on 2026-09-04:
 
-1. **The belief store learns from diagnostics.** `ym patterns` produced *"Pranab's interest in `why
+1. **The belief store learns from diagnostics.** `ym patterns` produced *"the owner's interest in `why
    roles verify` is likely driven by a need to understand the security or permission boundaries of
    the AI systems he is building…"* — from a command **I** ran while debugging. The pattern loop is
    not at fault: it requires two unique cited facts, validates citation indices, checks confidence,

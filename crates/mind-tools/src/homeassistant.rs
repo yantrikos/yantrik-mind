@@ -345,7 +345,7 @@ mod tests {
     #[test]
     fn digest_surfaces_the_signals_that_matter() {
         let ents = vec![
-            ent("person.pranab", "home", "Pranab", serde_json::json!({})),
+            ent("person.alexis", "home", "Alexis", serde_json::json!({})),
             ent(
                 "climate.living_room",
                 "heat",
@@ -362,7 +362,7 @@ mod tests {
             ent("sensor.cpu", "3.1", "CPU", serde_json::json!({})), // noise — must NOT clutter
         ];
         let d = render_home_digest(&ents);
-        assert!(d.contains("Pranab: home"), "presence: {d}");
+        assert!(d.contains("Alexis: home"), "presence: {d}");
         assert!(
             d.contains("Living Room")
                 && d.contains("19.5°")
@@ -405,7 +405,7 @@ mod tests {
         );
         // AWAY (person not_home, nobody home): TV-on-while-away fires, plus the always-on net-down rule
         let away = vec![
-            ent("person.pranab", "not_home", "Pranab", serde_json::json!({})),
+            ent("person.alexis", "not_home", "Alexis", serde_json::json!({})),
             tv.clone(),
             net_down.clone(),
         ];
@@ -420,7 +420,7 @@ mod tests {
         );
         // HOME: the same TV does NOT fire an away-alert (presence × device), but net-down still does
         let home = vec![
-            ent("person.pranab", "home", "Pranab", serde_json::json!({})),
+            ent("person.alexis", "home", "Alexis", serde_json::json!({})),
             tv.clone(),
             net_down.clone(),
         ];
@@ -432,7 +432,7 @@ mod tests {
         assert!(hk.iter().any(|k| k.starts_with("net_down")));
         // UNKNOWN presence (no explicit away) → conservative: no away-alerts (no false nags)
         let unknown = vec![
-            ent("person.pranab", "unknown", "Pranab", serde_json::json!({})),
+            ent("person.alexis", "unknown", "Alexis", serde_json::json!({})),
             tv,
         ];
         assert!(

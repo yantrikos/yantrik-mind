@@ -2972,7 +2972,7 @@ fn topical_relatedness(a: &str, b: &str, semantic_cosine: Option<f64>) -> f64 {
     // KNOWN DEFECT, deliberately left in place — see `the_real_world_false_contradictions_are_ignored`.
     // A shared leading word saturates this to 1.0, which opens the gate for every pair of beliefs
     // about the same person. Attempting to score the PREDICATE instead fixed the false positives
-    // and broke the true ones ("Pranab sleeps early" vs "Pranab stays up late" contradict while
+    // and broke the true ones ("Alexis sleeps early" vs "Alexis stays up late" contradict while
     // sharing no predicate words), so the correct fix needs the semantic signal to carry
     // antonym-shaped conflicts, and probably belongs in the detector rather than this filter.
     word_overlap.max(subject_overlap).max(semantic)
@@ -4057,7 +4057,7 @@ fn ensure_tensions_table(db: &YantrikDB) {
 ///
 /// Deduping on the raw `about` string looked right and was not: ONE contradiction reaches this
 /// function under several different strings, so every variant inserted its own row. Measured live —
-/// a single dead fact ("Pranab owns a Rosefield watch intended as a gift") held **54 rows covering
+/// a single dead fact ("Alexis owns a Harborton watch intended as a gift") held **54 rows covering
 /// 12 real pairs**, and across the whole table 55% of conflict rows were duplicates.
 ///
 /// Three things varied while the meaning did not:
@@ -4066,7 +4066,7 @@ fn ensure_tensions_table(db: &YantrikDB) {
 ///     other, so an exact-string match could never collapse them.
 ///   * **Both directions.** `A vs B` and `B vs A` are the same contradiction; 24 of 24 ordered
 ///     variants had their mirror stored as a separate row.
-///   * **Punctuation.** `pranab.co.in` and `pranab.co.in.` are the same claim to a reader and two
+///   * **Punctuation.** `example.com` and `example.com.` are the same claim to a reader and two
 ///     different strings to SQLite.
 ///
 /// So the key strips the format prefix and quotes, lowercases, drops non-alphanumerics, and SORTS
@@ -7922,15 +7922,15 @@ MIIEvg==" });
 
     /// One contradiction must be ONE row however it was spelled.
     ///
-    /// Built from the real 54-row Rosefield pile-up: 12 genuine pairs stored 54 times, because the
+    /// Built from the real 54-row Harborton pile-up: 12 genuine pairs stored 54 times, because the
     /// dedup matched the raw `about` string and three things varied while the meaning did not —
     /// two writer formats, both orderings, and stray punctuation.
     #[test]
     fn one_contradiction_is_one_key_however_it_was_written() {
-        let assert_path = "conflict: Pranab owns a Rosefield watch vs Pranab lives in Bentonville";
-        let dmn_path = "\"Pranab owns a Rosefield watch\" vs \"Pranab lives in Bentonville\"";
-        let reversed = "\"Pranab lives in Bentonville\" vs \"Pranab owns a Rosefield watch\"";
-        let punctuated = "conflict: Pranab lives in Bentonville. vs Pranab owns a Rosefield watch.";
+        let assert_path = "conflict: Alexis owns a Harborton watch vs Alexis lives in Springfield";
+        let dmn_path = "\"Alexis owns a Harborton watch\" vs \"Alexis lives in Springfield\"";
+        let reversed = "\"Alexis lives in Springfield\" vs \"Alexis owns a Harborton watch\"";
+        let punctuated = "conflict: Alexis lives in Springfield. vs Alexis owns a Harborton watch.";
 
         let k = tension_key(assert_path);
         assert_eq!(
@@ -7951,7 +7951,7 @@ MIIEvg==" });
 
         // Genuinely different pairs must NOT collapse — a dedup that over-merges hides real conflict.
         assert_ne!(
-            tension_key("conflict: Pranab owns a Rosefield watch vs Pranab has an iPhone"),
+            tension_key("conflict: Alexis owns a Harborton watch vs Alexis has an iPhone"),
             k,
             "different second operands are different contradictions"
         );
@@ -7972,16 +7972,16 @@ MIIEvg==" });
     /// which is the tell that nothing ever scored them.
     #[test]
     fn the_real_world_false_contradictions_are_ignored() {
-        let watch = "Pranab owns a Rosefield watch intended as a birthday gift for Brishti";
+        let watch = "Alexis owns a Harborton watch intended as a birthday gift for Charlie";
         let threshold = contradiction_relatedness_threshold();
         // CHARACTERISATION, NOT A SPEC: this asserts what the gate currently DOES, so the day
         // someone fixes it this test fails loudly and gets inverted rather than silently rotting.
         for other in [
-            "Pranab lives in Bentonville, United States",
-            "Pranab Sarkar has an iPhone",
-            "Pranab's personal website is https://pranab.co.in",
-            "Pranab has a daughter named Aadrisha",
-            "Pranab is most active around midnight and busiest on Wednesdays",
+            "Alexis lives in Springfield, United States",
+            "Alexis Rivera has an iPhone",
+            "Alexis's personal website is https://example.com",
+            "Alexis has a daughter named Isabella",
+            "Alexis is most active around midnight and busiest on Wednesdays",
         ] {
             let score = topical_relatedness(watch, other, None);
             assert!(
@@ -7993,7 +7993,7 @@ MIIEvg==" });
         // The gate must still ADMIT a genuine conflict about the same subject, or it is just off.
         let real = topical_relatedness(
             watch,
-            "Pranab gave Brishti a handbag instead of the Rosefield watch",
+            "Alexis gave Charlie a handbag instead of the Harborton watch",
             None,
         );
         assert!(
@@ -8471,11 +8471,11 @@ MIIEvg==" });
         };
         // The corpus. Every fact is stored, scope-tagged, and reachable by exact word match.
         let asha_health = "Asha's oncology appointment is on July 18"; // cross-owner AND sensitive
-        let primary_health = "Pranab's therapy session is on Tuesday evenings"; // sensitive, own
-        let primary_finance = "Pranab's mortgage payment is 2400 a month"; // sensitive, own
+        let primary_health = "Alexis's therapy session is on Tuesday evenings"; // sensitive, own
+        let primary_finance = "Alexis's mortgage payment is 2400 a month"; // sensitive, own
         let primary_cred = "the garage code is 4921"; // credentials, own
         let household = "dinner on Friday is at seven"; // household ordinary
-        let primary_ordinary = "Pranab prefers terse replies"; // own ordinary
+        let primary_ordinary = "Alexis prefers terse replies"; // own ordinary
         for (a, s) in [
             tell(asha_health, Scope::Private("asha".into())),
             tell(primary_health, Scope::primary()),
@@ -9057,10 +9057,10 @@ MIIEvg==" });
             "re-stored prior value must win"
         );
         // a different key stays independent
-        mem.profile_set("name", "Pranab").await.unwrap();
+        mem.profile_set("name", "Alexis").await.unwrap();
         assert_eq!(
             mem.profile_get("name").await.unwrap().as_deref(),
-            Some("Pranab")
+            Some("Alexis")
         );
         assert_eq!(
             mem.profile_get("holdings").await.unwrap().as_deref(),
@@ -9090,10 +9090,10 @@ MIIEvg==" });
             prefs.iter().map(|p| &p.text).collect::<Vec<_>>()
         );
 
-        mem.store_goal("Buy a handbag and watch combo for wife by July 23")
+        mem.store_goal("Buy a handbag and watch combo for wife by June 23")
             .await
             .unwrap();
-        mem.store_goal("buy a handbag + watch combo under $200 for wife before July 23, 2026")
+        mem.store_goal("buy a handbag + watch combo under $200 for wife before June 23, 2026")
             .await
             .unwrap(); // paraphrase
         mem.store_goal("Track GitHub repositories for new issues")
@@ -9426,7 +9426,7 @@ MIIEvg==" });
             Scope::Private("primary".into()),
             Scope::Private("wife".into()),
         );
-        // Pranab (primary), in a private DM, tells the bot his surprise gift plan.
+        // Alexis (primary), in a private DM, tells the bot his surprise gift plan.
         mem.remember_as_belief_scoped(
             BeliefAssertion {
                 statement: "I am getting my wife a gold watch for her birthday".into(),
@@ -9468,7 +9468,7 @@ MIIEvg==" });
             "LEAK: wife saw the surprise: {:?}",
             wife_view.iter().map(|r| &r.item.text).collect::<Vec<_>>()
         );
-        // Pranab MUST see his own private belief.
+        // Alexis MUST see his own private belief.
         let p_view = mem
             .recall_typed(q("birthday gift watch"), &member_ctx(primary.clone()))
             .await
@@ -9520,7 +9520,7 @@ MIIEvg==" });
         // Positive evidence raises confidence above the 0.5 prior.
         let b = mem
             .remember_as_belief(BeliefAssertion {
-                statement: "Pranab prefers terse replies".into(),
+                statement: "Alexis prefers terse replies".into(),
                 polarity: 1.0,
                 weight: 2.0,
                 source_event: Some("he told me".into()),
@@ -9533,7 +9533,7 @@ MIIEvg==" });
             "positive evidence should raise confidence, got {}",
             b.confidence
         );
-        assert_eq!(b.id, "Pranab prefers terse replies");
+        assert_eq!(b.id, "Alexis prefers terse replies");
 
         // Recall finds it by overlapping words.
         let r = mem
@@ -9554,7 +9554,7 @@ MIIEvg==" });
 
         // A contradicting belief + an explicit contradiction link.
         mem.remember_as_belief(BeliefAssertion {
-            statement: "Pranab prefers long detailed replies".into(),
+            statement: "Alexis prefers long detailed replies".into(),
             polarity: 1.0,
             weight: 2.0,
             source_event: None,
@@ -9563,8 +9563,8 @@ MIIEvg==" });
         .await
         .unwrap();
         mem.relate(
-            "Pranab prefers terse replies",
-            "Pranab prefers long detailed replies",
+            "Alexis prefers terse replies",
+            "Alexis prefers long detailed replies",
             "contradicts",
             0.9,
         )
@@ -9586,7 +9586,7 @@ MIIEvg==" });
         // Explanation returns the belief with its evidence trail.
         let (belief, _ev) = mem
             .explain_belief(
-                "Pranab prefers terse replies",
+                "Alexis prefers terse replies",
                 &mind_types::AccessContext::operator_audit(),
             )
             .await
@@ -9601,7 +9601,7 @@ MIIEvg==" });
         // Negative evidence pushes a belief's confidence down.
         let down = mem
             .remember_as_belief(BeliefAssertion {
-                statement: "Pranab is in Tokyo".into(),
+                statement: "Alexis is in Tokyo".into(),
                 polarity: -1.0,
                 weight: 2.0,
                 source_event: None,
@@ -9633,8 +9633,8 @@ MIIEvg==" });
         );
 
         let same_subject = topical_relatedness(
-            "Pranab prefers terse replies",
-            "Pranab prefers long detailed replies",
+            "Alexis prefers terse replies",
+            "Alexis prefers long detailed replies",
             None,
         );
         assert!(
@@ -9662,8 +9662,8 @@ MIIEvg==" });
         for statement in [
             "The Pacific Ocean is deep",
             "Rust 1.96 has improved diagnostics",
-            "Pranab sleeps early",
-            "Pranab stays up late",
+            "Alexis sleeps early",
+            "Alexis stays up late",
         ] {
             mem.remember_as_belief(BeliefAssertion {
                 statement: statement.into(),
@@ -9684,8 +9684,8 @@ MIIEvg==" });
         .await
         .unwrap();
         mem.relate(
-            "Pranab sleeps early",
-            "Pranab stays up late",
+            "Alexis sleeps early",
+            "Alexis stays up late",
             "contradicts",
             0.9,
         )
@@ -9701,8 +9701,8 @@ MIIEvg==" });
             1,
             "only the related pair should survive: {conflicts:?}"
         );
-        assert!(conflicts[0].belief_a.contains("Pranab"));
-        assert!(conflicts[0].belief_b.contains("Pranab"));
+        assert!(conflicts[0].belief_a.contains("Alexis"));
+        assert!(conflicts[0].belief_b.contains("Alexis"));
     }
 
     /// The CHEAP task tier: plain CRUD, no cognitive ops, in the same store.
@@ -9774,7 +9774,7 @@ MIIEvg==" });
         );
         // a genuinely different intent is NOT swallowed
         mem.add_task(
-            "Order wife's birthday gift by July 17th to ensure delivery by July 23rd",
+            "Order wife's birthday gift by July 17th to ensure delivery by June 23rd",
             "high",
             None,
         )
@@ -9786,7 +9786,7 @@ MIIEvg==" });
             "distinct intent stays separate"
         );
         // and its own paraphrase dedups against it
-        mem.add_task("Order wife's birthday gift (handbag + watch combo) by July 17th to ensure delivery by July 23rd", "high", None).await.unwrap();
+        mem.add_task("Order wife's birthday gift (handbag + watch combo) by July 17th to ensure delivery by June 23rd", "high", None).await.unwrap();
         assert_eq!(
             mem.list_tasks(false).await.unwrap().len(),
             2,
@@ -9802,7 +9802,7 @@ MIIEvg==" });
         let mem = MemoryHandle::spawn(":memory:", 64).unwrap();
         for s in [
             "the cat sat quietly on the mat",
-            "Pranab prefers concise answers",
+            "Alexis prefers concise answers",
             "the stock market fell sharply today",
         ] {
             mem.remember_as_belief(BeliefAssertion {
@@ -9815,7 +9815,7 @@ MIIEvg==" });
             .await
             .unwrap();
         }
-        // "he likes short responses" shares no keywords with "Pranab prefers concise answers".
+        // "he likes short responses" shares no keywords with "Alexis prefers concise answers".
         let r = mem
             .recall_typed(
                 RecallQuery {
@@ -10020,7 +10020,7 @@ MIIEvg==" });
 
         // Establish two contradicting beliefs and link them.
         mem.remember_as_belief(BeliefAssertion {
-            statement: "Pranab sleeps early".into(),
+            statement: "Alexis sleeps early".into(),
             polarity: 1.0,
             weight: 2.0,
             source_event: None,
@@ -10029,7 +10029,7 @@ MIIEvg==" });
         .await
         .unwrap();
         mem.remember_as_belief(BeliefAssertion {
-            statement: "Pranab stays up late".into(),
+            statement: "Alexis stays up late".into(),
             polarity: 1.0,
             weight: 2.0,
             source_event: None,
@@ -10038,8 +10038,8 @@ MIIEvg==" });
         .await
         .unwrap();
         mem.relate(
-            "Pranab sleeps early",
-            "Pranab stays up late",
+            "Alexis sleeps early",
+            "Alexis stays up late",
             "contradicts",
             0.8,
         )
@@ -10057,7 +10057,7 @@ MIIEvg==" });
 
         // A new assert_belief triggers the scan — the pre-existing conflict must now appear.
         mem.remember_as_belief(BeliefAssertion {
-            statement: "Pranab sleeps early".into(),
+            statement: "Alexis sleeps early".into(),
             polarity: 1.0,
             weight: 0.5,
             source_event: Some("second observation".into()),

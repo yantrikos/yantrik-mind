@@ -10,7 +10,7 @@ bash "$FIX/run/proxy.sh" up cb2proxy-mind-smoke "$OUT/count" 172.30.0.7 >/dev/nu
 docker run -d --name cb2-mind-smoke --network cb2net --dns 127.0.0.1 --memory 4g --cpus 4 --pids-limit 512 --read-only --tmpfs /tmp:size=256m \
   -v /opt/yantrik-mind/mind-core:/mind-core:ro -v "$OUT/state:/state" -v "$OUT/count:/count:ro" \
   -e YM_DB=/state/mind.db -e YM_WEB_DIR=/state/public -e YM_WEB_PORT=8099 -e YM_WEB_URL=http://127.0.0.1:8099 -e YM_WEBUI_PORT=8091 -e YM_CTL_PORT=8078 \
-  -e YM_OPERATOR=cb2 -e YM_TZ=Asia/Kolkata -e YM_LOCAL_OLLAMA_URL=http://172.30.0.7:8080 -e YM_LOCAL_OLLAMA_MODEL=qwen3.8:27b-q4_K_M \
+  -e YM_OPERATOR=cb2 -e YM_TZ=UTC -e YM_LOCAL_OLLAMA_URL=http://172.30.0.7:8080 -e YM_LOCAL_OLLAMA_MODEL=qwen3.8:27b-q4_K_M \
   -e YM_PRIVATE_PROVIDERS=ollama-local -e YM_HOUSEHOLD_PROVIDERS=ollama-local -e YM_INFER_PERMITS=2 \
   -e YM_DMN=off -e YM_PROACTIVE=off -e YM_PATTERNS=off -e YM_HOME_WATCH=off cb2-mind /mind-core >/dev/null || { echo "container did not start"; exit 1; }
 sleep 12

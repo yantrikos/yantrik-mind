@@ -4745,7 +4745,7 @@ mod tests {
         let log = DecisionLog::open(&path);
         // Interleave two traces; reconstruction must pull out only t-a's events in order.
         let mut start = DecisionEvent::new("2026-trace-alpha", "packet_created");
-        start.trigger = Some("future_node:brishti-birthday window opened".into());
+        start.trigger = Some("future_node:charlie-birthday window opened".into());
         start.candidates = vec!["gift_scout".into(), "ask_owner".into()];
         start.rejected = vec!["ask_owner (answerable from memory)".into()];
         start.chosen = Some("gift_scout".into());

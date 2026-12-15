@@ -919,7 +919,7 @@ impl super::ConversationEngine {
     }
 
     /// ---------- CREATIVE STUDIO ----------
-    /// Free-form photo creation: "collage of Brishti from different parties and traditional
+    /// Free-form photo creation: "collage of Charlie from different parties and traditional
     /// outfits", "morning vibe picture of us with a unique caption". Intent is parsed, photos are
     /// selected for DIVERSITY (semantic theme + person filters + one-per-month spread), composed
     /// (face-centered collage grid or single), and captioned with grounded, non-generic words.

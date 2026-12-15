@@ -5091,14 +5091,14 @@ mod chaining_tests {
     fn resolve_args_reaches_nested_strings() {
         let mut vars = HashMap::new();
         vars.insert("page".to_string(), Value::String("<!doctype html>…".into()));
-        vars.insert("who".to_string(), Value::String("Pranab".into()));
+        vars.insert("who".to_string(), Value::String("Alexis".into()));
         let out = resolve_args(
             &serde_json::json!({"html": "{{page}}", "meta": {"author": "{{who}}"}, "tags": ["{{who}}"], "n": 3}),
             &vars,
         );
         assert_eq!(out["html"], "<!doctype html>…");
-        assert_eq!(out["meta"]["author"], "Pranab");
-        assert_eq!(out["tags"][0], "Pranab");
+        assert_eq!(out["meta"]["author"], "Alexis");
+        assert_eq!(out["tags"][0], "Alexis");
         assert_eq!(out["n"], 3, "non-strings are untouched");
     }
 

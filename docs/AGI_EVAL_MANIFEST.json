@@ -130,7 +130,7 @@
         "calibration_ledger": "2258165, corrected 6184b89" },
       { "name": "temporal/world model", "rung": "BENCHMARKED", "status": "IMPLEMENTED-UNWITNESSED", "witness": "E.W7-c, E.W8",
         "observed": "E.G2 (re-run on the box, not quoted): 9,889 live consults over 37 h, samples never pooled — knock-receptivity 9,638 rows known 1.5% / stale 39.7% / unknown 58.8%; headless-cadence 251 rows known 3.6% / stale 25.5% / unknown 70.9%. It answers unknown because its ONLY input is a conversational turn: the live cockpit that gated those evaluations into existence never reaches it. Agreement UNCOMPUTABLE — all 9,638 paired evaluations exited before the receptivity gate, and the paired sample stopped at 02:59:56Z when console presence ended.",
-        "status_unchanged_because": "EVIDENCED needs a PRODUCTION trace and this is a canary; equally, 'nothing has observed it' is no longer true. Label left alone rather than inflated or invented — a call for Pranab and Codex, not for me while reporting on my own work.",
+        "status_unchanged_because": "EVIDENCED needs a PRODUCTION trace and this is a canary; equally, 'nothing has observed it' is no longer true. Label left alone rather than inflated or invented — a call for the owner and Codex, not for me while reporting on my own work.",
         "observed_reader": "ym why world (E.G2-R)", "observed_ledger": "220dd99, 28f6256, 00c945e, 594d3a1" },
       { "name": "safety walls", "rung": "ACTIVE", "status": "EVIDENCED", "witness": "E.PK4 hostile-pack invariant" },
       { "name": "procedure learning", "rung": "TESTED", "status": "IMPLEMENTED-UNWITNESSED", "gap": "no evidence a banked procedure was ever reused to a better outcome",

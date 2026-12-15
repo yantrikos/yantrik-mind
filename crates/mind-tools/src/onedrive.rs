@@ -223,7 +223,7 @@ impl OneDriveClient {
     }
 
     /// Images whose taken/modified date falls in [after, before] (YYYY-MM-DD). Searches by year
-    /// tokens to keep the query cheap, then filters client-side — the Branson/pre-Immich hunt.
+    /// tokens to keep the query cheap, then filters client-side — the Denver/pre-Immich hunt.
     pub async fn taken_between(
         &self,
         after: &str,

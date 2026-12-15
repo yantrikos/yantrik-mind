@@ -185,3 +185,6 @@ mod persona_tests {
         assert!(found.is_empty(), "a prompt names the Mind JARVIS outright: {found:?}");
     }
 }
+
+#[cfg(test)]
+mod ci_red_probe { #[test] fn deliberately_broken() { assert_eq!(1, 2, "CI red probe"); } }

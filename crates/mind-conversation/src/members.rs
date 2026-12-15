@@ -459,7 +459,7 @@ impl super::ConversationEngine {
             return reply;
         }
         // Looser photo intent for members: event phrasings without a photo-noun ("get one from
-        // Aadrisha's last birthday") still reach retrieval instead of the chat model.
+        // Isabella's last birthday") still reach retrieval instead of the chat model.
         if let Some(q) = member_photo_intent(user_text) {
             return self
                 .photo_find_and_send_for(&q, member_chat, Some(&name))
@@ -484,7 +484,7 @@ impl super::ConversationEngine {
         messages.evidence(
             mind_types::Channel::PeopleRoster,
             ChatMessage::system(format!(
-                "SPEAKER CONTEXT (hard rules):\n- You are talking with {name}{} — a registered family member, on THEIR own private channel.\n- Address {name} by name. NEVER address or confuse them with {primary_name} (the primary user).\n- {primary_name}'s private information, notes, plans, purchases and surprises are OFF-LIMITS here. If asked about them, say warmly that it's private.\n- What {name} shares with you is THEIR private space — treasure it for them.\n- Capabilities like photo finding, collages, reminders and the daily brief are handled AUTOMATICALLY before your reply. If such a request still reached you, the handler missed it — ask them to rephrase (e.g. 'show me photos of Aadrisha'). You CANNOT attach or send files yourself: NEVER say you are sending/attaching a photo and NEVER claim one was sent.",
+                "SPEAKER CONTEXT (hard rules):\n- You are talking with {name}{} — a registered family member, on THEIR own private channel.\n- Address {name} by name. NEVER address or confuse them with {primary_name} (the primary user).\n- {primary_name}'s private information, notes, plans, purchases and surprises are OFF-LIMITS here. If asked about them, say warmly that it's private.\n- What {name} shares with you is THEIR private space — treasure it for them.\n- Capabilities like photo finding, collages, reminders and the daily brief are handled AUTOMATICALLY before your reply. If such a request still reached you, the handler missed it — ask them to rephrase (e.g. 'show me photos of Isabella'). You CANNOT attach or send files yourself: NEVER say you are sending/attaching a photo and NEVER claim one was sent.",
                 if rel.is_empty() { String::new() } else { format!(" ({primary_name}'s {rel})") },
             )),
         );

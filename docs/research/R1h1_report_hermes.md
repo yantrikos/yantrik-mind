@@ -139,8 +139,8 @@ sequence. A real learned serialisation is very unlikely to be shorter than 3 per
 
 ## 6. Threats to validity / how MDG could look better than it is
 
-- NL counted as raw words, not BPE tokens. BPE would merge rare words (e.g. bentonville,
-bentonville) and REDUCE the NL count, making MDG look worse still.
+- NL counted as raw words, not BPE tokens. BPE would merge rare words (e.g. springfield,
+springfield) and REDUCE the NL count, making MDG look worse still.
 - MDG_G is already the best case for MDG. It assumes a global shared node identity with zero
 cost to reference, which the spec's per-sequence learned codes do not obviously provide.
 - The 16 sentences are hand-authored and minimal. If real semantic annotation is less economical

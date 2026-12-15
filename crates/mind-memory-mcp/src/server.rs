@@ -468,7 +468,7 @@ impl MemoryServer {
         ok(json!({ "count": found.len(), "conflicts": found }))
     }
 
-    #[tool(description = "Record a relationship between two things, e.g. Pranab --lives_in--> Bentonville.")]
+    #[tool(description = "Record a relationship between two things, e.g. Alexis --lives_in--> Springfield.")]
     async fn relate(&self, Parameters(i): Parameters<RelateInput>) -> Result<CallToolResult, McpError> {
         self.need("believe")?;
         self.mem

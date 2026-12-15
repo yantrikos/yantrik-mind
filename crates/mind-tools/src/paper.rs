@@ -287,7 +287,7 @@ pub fn arxiv_search(query: &str, max: usize) -> anyhow::Result<Vec<(String, Stri
     let body = mind_net::get(&url)
         .set(
             "User-Agent",
-            "yantrik-mind research reader (contact: developer@pranab.co.in)",
+            "yantrik-mind research reader (contact: developer@example.com)",
         )
         .timeout(std::time::Duration::from_secs(30))
         .call()?

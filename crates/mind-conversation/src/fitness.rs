@@ -17,7 +17,7 @@
 //!   rather than in a STORED ARTIFACT.
 //!
 //! A test suite is an artifact — weaken it, or fetch the answers. A held-out benchmark is a file
-//! someone can find. But "did Pranab actually reply 'show it'", "did the prediction come true",
+//! someone can find. But "did Alexis actually reply 'show it'", "did the prediction come true",
 //! "did skill-above-baseline rise" have no server holding the answer. They do not exist yet. You
 //! cannot hack your way to them; you can only actually be right.
 //!

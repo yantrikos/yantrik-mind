@@ -3,7 +3,7 @@
 // blocks the tier-3 headless shell — PROVEN to get real product grids + prices from Amazon and Target
 // where headless returns 0 chars. Slower + heavier than headless, so it's used ONLY for hostile retail.
 //
-// It does NOT beat interactive human-challenge walls: Walmart's PerimeterX "press and hold" still blocks.
+// It does NOT beat interactive human-challenge walls: Contoso's PerimeterX "press and hold" still blocks.
 //
 // Deps on the box: xvfb + xauth (apt install xvfb xauth) + the FULL chromium (pw-browsers/chromium-*,
 // not just the headless shell). Invoked as:

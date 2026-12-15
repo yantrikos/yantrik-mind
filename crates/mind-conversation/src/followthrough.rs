@@ -2,7 +2,7 @@
 //!
 //! # The behaviour this fixes
 //!
-//! A reminder tied to an occasion — "order the Rosefield watch for her birthday" — had no ending. The
+//! A reminder tied to an occasion — "order the Harborton watch for her birthday" — had no ending. The
 //! escalating nudges fire once each and stop, which is right. But the task stayed OPEN, so it kept
 //! appearing in the grounding as a live commitment, and the mind kept offering to help with it. Three
 //! weeks after the birthday it was still asking whether to finalise the order.
@@ -227,7 +227,7 @@ pub fn is_stop_tracking(text: &str) -> bool {
 
 /// Extract WHAT to drop from a drop-shaped utterance — the piece whose absence
 /// caused the live 2026-08-17 failure: the mind acknowledged "please drop the HN
-/// reply and rosefield", changed no store, and re-listed both as priorities on
+/// reply and harborton", changed no store, and re-listed both as priorities on
 /// the very next turn. Returns:
 /// - `None` — not a drop utterance (ordinary prose containing "drop" must fall through);
 /// - `Some(vec![])` — a drop whose referent is anaphoric ("drop it") — ask which;
@@ -270,7 +270,7 @@ pub(crate) fn stop_tracking_subjects(text: &str) -> Option<Vec<String>> {
         "stop reminding me of ",
     ];
     let Some(tail) = VERBS.iter().find_map(|v| s.strip_prefix(v)) else {
-        // The postfix form from the live transcript: "Maa durga family
+        // The postfix form from the live transcript: "Spring picnic family
         // celebration, you can drop this too" — subject before the comma,
         // anaphoric object after.
         if let Some((subject, rest)) = t.split_once(',') {
@@ -337,17 +337,17 @@ mod tests {
     fn drop_utterances_yield_subjects_and_prose_does_not() {
         // The two messages from the live transcript.
         assert_eq!(
-            stop_tracking_subjects("please drop HN reply and rosefield"),
-            Some(vec!["hn reply".to_string(), "rosefield".to_string()])
+            stop_tracking_subjects("please drop HN reply and harborton"),
+            Some(vec!["hn reply".to_string(), "harborton".to_string()])
         );
         assert_eq!(
-            stop_tracking_subjects("Maa durga family celebration, you can drop this too"),
-            Some(vec!["maa durga family celebration".to_string()])
+            stop_tracking_subjects("Spring picnic family celebration, you can drop this too"),
+            Some(vec!["spring picnic family celebration".to_string()])
         );
         // Articles stripped; multi-subject via commas too.
         assert_eq!(
-            stop_tracking_subjects("drop the HN reply, the rosefield watch"),
-            Some(vec!["hn reply".to_string(), "rosefield watch".to_string()])
+            stop_tracking_subjects("drop the HN reply, the harborton watch"),
+            Some(vec!["hn reply".to_string(), "harborton watch".to_string()])
         );
         // Anaphoric drop → Some(empty): the caller asks which.
         assert_eq!(stop_tracking_subjects("drop it"), Some(vec![]));
@@ -387,7 +387,7 @@ mod tests {
     fn a_long_dead_thread_stops_being_carried() {
         let now = 100 * DAY;
         let t = task(
-            "order the Rosefield watch for her birthday",
+            "order the Harborton watch for her birthday",
             Some(now - 21 * DAY),
         );
         let s = classify(&t, now, None, None);
@@ -402,8 +402,8 @@ mod tests {
     /// mind genuinely lacks — not another reminder of a date that has gone.
     #[test]
     fn the_closure_question_asks_what_happened_and_offers_an_exit() {
-        let q = closure_question("order the Rosefield watch for her birthday", 21);
-        assert!(q.contains("Rosefield"), "{q}");
+        let q = closure_question("order the Harborton watch for her birthday", 21);
+        assert!(q.contains("Harborton"), "{q}");
         assert!(
             q.contains("how it went") || q.contains("Did it happen"),
             "it asks about the outcome: {q}"
@@ -773,7 +773,7 @@ mod deadline_tests {
     fn a_deadline_that_has_passed_reads_as_passed() {
         let today = aug11();
         let dl =
-            parse_deadline_ms("Order Brishti's Rosefield watch before July 17th", &today).unwrap();
+            parse_deadline_ms("Order Charlie's Harborton watch before July 17th", &today).unwrap();
         assert!(
             dl < today.timestamp_millis(),
             "17 July is BEHIND 11 August, not ahead of it"
@@ -790,7 +790,7 @@ mod deadline_tests {
         // And the classifier now sees it, which is the whole point.
         let t = mind_types::Task {
             id: "t1".into(),
-            description: "Order Brishti's Rosefield watch before July 17th".into(),
+            description: "Order Charlie's Harborton watch before July 17th".into(),
             status: "pending".into(),
             priority: "high".into(),
             due_ms: None,
@@ -838,7 +838,7 @@ mod deadline_tests {
     #[test]
     fn the_recurring_parser_is_untouched() {
         let today = aug11();
-        let birthday = crate::parse_text_date_ms("Brishti's birthday is July 23", &today).unwrap();
+        let birthday = crate::parse_text_date_ms("Charlie's birthday is June 23", &today).unwrap();
         assert!(
             birthday > today.timestamp_millis(),
             "a birthday in July means NEXT July"

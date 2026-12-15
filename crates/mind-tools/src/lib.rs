@@ -1629,7 +1629,7 @@ impl FbClient {
 }
 
 /// Immich (self-hosted photo server). The real "know my life in pictures" lane: its
-/// LOCAL ML already named faces (Brishti, Aadrisha, ...) and indexed every asset — we just query it.
+/// LOCAL ML already named faces (Charlie, Isabella, ...) and indexed every asset — we just query it.
 /// Env: IMMICH_SERVER (host or URL), IMMICH_USER_API_KEY (x-api-key). The ONLY writes ever
 /// performed are person naming + merging — both driven by the user's own who-is-this answers
 /// (opt-in granted 2026-07-02); nothing is ever deleted or uploaded.

@@ -538,7 +538,7 @@ impl super::ConversationEngine {
             };
             // FAMILIAR SET: a place photographed in >=4 distinct months of a year is home-region
             // (the neighboring suburb, the office town) — not a trip destination. Kills the
-            // Bentonville-as-a-trip artifact around a Centerton home.
+            // Springfield-as-a-trip artifact around a Fairmount home.
             let mut year_city_months: std::collections::HashMap<
                 (i32, String),
                 std::collections::HashSet<String>,
@@ -993,7 +993,7 @@ impl super::ConversationEngine {
                 }
             }
         }
-        // 2a. LABELED EVENT anniversaries first — "Aadrisha's birthday party, 3 years ago,
+        // 2a. LABELED EVENT anniversaries first — "Isabella's birthday party, 3 years ago,
         //     87 photos" is the strongest memory this system can produce.
         {
             let mmdd = today.format("%m-%d").to_string();
@@ -1035,7 +1035,7 @@ impl super::ConversationEngine {
             }
         }
         // 2. Experience anniversaries: a trip that STARTED on this date in a past year beats a
-        //    generic same-day photo ("3 years since Kolkata" is a chapter, not a coincidence).
+        //    generic same-day photo ("3 years since Lisbon" is a chapter, not a coincidence).
         {
             let mmdd = today.format("%m-%d").to_string();
             for t in self.load_trips().await.iter().take(60) {

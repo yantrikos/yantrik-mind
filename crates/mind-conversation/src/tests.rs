@@ -7,7 +7,7 @@ use mind_types::BeliefAssertion;
 use sha2::{Digest, Sha256};
 use yantrik_ml::LLMBackend;
 
-/// THE DROP REGRESSION (live, 2026-08-17 01:25): "please drop HN reply and rosefield" was
+/// THE DROP REGRESSION (live, 2026-08-17 01:25): "please drop HN reply and harborton" was
 /// acknowledged in words, no store changed, and the very next reply re-listed both as
 /// "immediate priorities" — because the turn pipeline was add-only and every store that can
 /// resurface an item had its own (or no) close path. A drop must now close the item in EVERY
@@ -29,17 +29,17 @@ async fn a_conversational_drop_closes_every_store_and_stays_dropped() {
     )
     .await
     .unwrap();
-    mem.add_task("check the Rosefield watch order status", "medium", None)
+    mem.add_task("check the Harborton watch order status", "medium", None)
         .await
         .unwrap();
     mem.add_task("log the judgment ledger predictions", "medium", None)
         .await
         .unwrap();
-    conv.save_watches(&[serde_json::json!({"query": "rosefield watch", "best": 199.0})])
+    conv.save_watches(&[serde_json::json!({"query": "harborton watch", "best": 199.0})])
         .await;
-    conv.save_news_topics(&["rosefield".to_string(), "geopolitics".to_string()])
+    conv.save_news_topics(&["harborton".to_string(), "geopolitics".to_string()])
         .await;
-    conv.save_threads(&[serde_json::json!({"status": "open", "trigger": "rosefield order update", "deliverable": "order status"})]).await;
+    conv.save_threads(&[serde_json::json!({"status": "open", "trigger": "harborton order update", "deliverable": "order status"})]).await;
     let _ = mem
         .profile_set("future_nodes", &serde_json::json!([{"label": "HN reply deadline", "when_ms": 4_102_444_800_000i64, "status": "open"}]).to_string())
         .await;
@@ -47,7 +47,7 @@ async fn a_conversational_drop_closes_every_store_and_stays_dropped() {
     // The exact live utterance, through the real turn pipeline.
     let reply = conv
         .handle_turn_as(
-            "please drop HN reply and rosefield",
+            "please drop HN reply and harborton",
             TurnIdentity::primary(),
         )
         .await
@@ -62,7 +62,7 @@ async fn a_conversational_drop_closes_every_store_and_stays_dropped() {
     assert!(
         !open
             .iter()
-            .any(|t| t.description.contains("HN reply") || t.description.contains("Rosefield")),
+            .any(|t| t.description.contains("HN reply") || t.description.contains("Harborton")),
         "dropped commitments must leave the open ledger: {open:?}"
     );
     assert!(
@@ -93,7 +93,7 @@ async fn a_conversational_drop_closes_every_store_and_stays_dropped() {
 
     // The postfix form from the transcript's second message also grounds.
     mem.add_task(
-        "confirm the Maa Durga family celebration plans",
+        "confirm the Spring Picnic family celebration plans",
         "medium",
         None,
     )
@@ -101,7 +101,7 @@ async fn a_conversational_drop_closes_every_store_and_stays_dropped() {
     .unwrap();
     let reply2 = conv
         .handle_turn_as(
-            "Maa durga family celebration, you can drop this too",
+            "Spring picnic family celebration, you can drop this too",
             TurnIdentity::primary(),
         )
         .await
@@ -109,7 +109,7 @@ async fn a_conversational_drop_closes_every_store_and_stays_dropped() {
     assert!(reply2.contains("Dropped"), "{reply2}");
     let open2 = mem.list_tasks(false).await.unwrap();
     assert!(
-        !open2.iter().any(|t| t.description.contains("Maa Durga")),
+        !open2.iter().any(|t| t.description.contains("Spring Picnic")),
         "{open2:?}"
     );
 
@@ -118,8 +118,8 @@ async fn a_conversational_drop_closes_every_store_and_stays_dropped() {
     let (personal, _) = conv.open_and_internal_tasks().await;
     assert!(
         !personal.iter().any(|t| t.description.contains("HN reply")
-            || t.description.contains("Rosefield")
-            || t.description.contains("Maa Durga")),
+            || t.description.contains("Harborton")
+            || t.description.contains("Spring Picnic")),
         "grounding must not re-list dropped items: {personal:?}"
     );
 
@@ -890,7 +890,7 @@ fn reminders_are_set_only_when_asked() {
     let src = include_str!("lib.rs");
     assert!(!src.contains("`add_reminder` so you follow up"));
     // E.REM1b (542, 16 Oct): a prohibition put reminders on the model's mind; say what to do instead.
-    // Pranab (16 Oct, E.REM1c): save and confirm -- no reminder offer while the desktop cannot
+    // Alexis (16 Oct, E.REM1c): save and confirm -- no reminder offer while the desktop cannot
     // deliver one (it returns with Stage 2), and nothing about other events.
     assert!(src.contains("one sentence that confirms it") && src.contains("nothing about other facts or events"));
     assert!(!src.contains(&["Want a ", "reminder?"].concat()));
@@ -909,7 +909,7 @@ fn reminders_are_set_only_when_asked() {
 async fn consolidation_distills_beliefs_and_commitments() {
     let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
     let memarc: Arc<dyn MemoryFacade> = Arc::new(mem.clone());
-    let extracted = r#"{"beliefs":[{"statement":"Pranab prefers terse replies","certainty":0.9}],"goals":[],"preferences":[],"commitments":[{"task":"send Pranab the Q3 report","due":"in 2 days"}],"people":[]}"#;
+    let extracted = r#"{"beliefs":[{"statement":"Alexis prefers terse replies","certainty":0.9}],"goals":[],"preferences":[],"commitments":[{"task":"send Alexis the Q3 report","due":"in 2 days"}],"people":[]}"#;
     let pool = mind_inference::InferencePool::new(
         Arc::new(ScriptedLLM::new(extracted)) as Arc<dyn LLMBackend>,
         1,
@@ -1446,7 +1446,7 @@ async fn consolidation_cannot_bypass_the_people_blocklist_through_an_alias() {
 async fn consolidation_accepts_whole_word_alias_provenance_for_a_new_person() {
     let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
     let memarc: Arc<dyn MemoryFacade> = Arc::new(mem);
-    let person = r#"{"beliefs":[],"goals":[],"preferences":[],"commitments":[],"people":[{"name":"Aadrisha","aliases":["Arya"],"relationship":"friend","facts":[],"dates":[]}] }"#;
+    let person = r#"{"beliefs":[],"goals":[],"preferences":[],"commitments":[],"people":[{"name":"Isabella","aliases":["Ivy"],"relationship":"friend","facts":[],"dates":[]}] }"#;
     let pool = mind_inference::InferencePool::new(
         Arc::new(ScriptedLLM::new(person)) as Arc<dyn LLMBackend>,
         1,
@@ -1454,7 +1454,7 @@ async fn consolidation_accepts_whole_word_alias_provenance_for_a_new_person() {
     let conv = ConversationEngine::new(memarc.clone(), pool, "JARVIS");
     for i in 0..6 {
         memarc
-            .append_message("user", &format!("Arya planning row {i}"))
+            .append_message("user", &format!("Ivy planning row {i}"))
             .await
             .unwrap();
     }
@@ -1464,13 +1464,13 @@ async fn consolidation_accepts_whole_word_alias_provenance_for_a_new_person() {
     assert_eq!(profiles.len(), 1);
     assert_eq!(
         profiles[0].get("name").and_then(|value| value.as_str()),
-        Some("Aadrisha")
+        Some("Isabella")
     );
     assert!(
         profiles[0]
             .get("aliases")
             .and_then(|value| value.as_array())
-            .is_some_and(|aliases| aliases.iter().any(|alias| alias.as_str() == Some("Arya"))),
+            .is_some_and(|aliases| aliases.iter().any(|alias| alias.as_str() == Some("Ivy"))),
         "the user-mentioned alias must remain attached to the canonical profile"
     );
 }
@@ -1644,7 +1644,7 @@ async fn consolidation_caps_belief_weight_at_one() {
     // evidence piece can raise confidence to at most sigmoid(1.0) ≈ 0.731.
     let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
     let memarc: Arc<dyn MemoryFacade> = Arc::new(mem.clone());
-    let extracted = r#"{"beliefs":[{"statement":"Pranab loves async Rust","certainty":0.95}],"goals":[],"preferences":[],"commitments":[],"people":[]}"#;
+    let extracted = r#"{"beliefs":[{"statement":"Alexis loves async Rust","certainty":0.95}],"goals":[],"preferences":[],"commitments":[],"people":[]}"#;
     let pool = mind_inference::InferencePool::new(
         Arc::new(ScriptedLLM::new(extracted)) as Arc<dyn LLMBackend>,
         1,
@@ -1736,9 +1736,9 @@ async fn dmn_associates_a_hypothesis_when_idle() {
     let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
     let memarc: Arc<dyn MemoryFacade> = Arc::new(mem.clone());
     for s in [
-        "Pranab prefers terse replies",
-        "Pranab loves async Rust",
-        "Pranab pre-registers kill criteria before experiments",
+        "Alexis prefers terse replies",
+        "Alexis loves async Rust",
+        "Alexis pre-registers kill criteria before experiments",
     ] {
         memarc
             .remember_as_belief(BeliefAssertion {
@@ -1751,7 +1751,7 @@ async fn dmn_associates_a_hypothesis_when_idle() {
             .await
             .unwrap();
     }
-    let insight = "Pranab consistently optimizes for signal over noise.";
+    let insight = "Alexis consistently optimizes for signal over noise.";
     let pool = mind_inference::InferencePool::new(
         Arc::new(ScriptedLLM::new(insight)) as Arc<dyn LLMBackend>,
         1,
@@ -1836,7 +1836,7 @@ async fn dmn_rehearse_flags_stale_high_confidence_belief() {
     // weight=1.0 → log_odds=1.0 → confidence≈0.73 (above the 0.7 threshold) → must be flagged.
     memarc
         .remember_as_belief(BeliefAssertion {
-            statement: "Pranab values fast iteration over perfect design".into(),
+            statement: "Alexis values fast iteration over perfect design".into(),
             polarity: 1.0,
             weight: 1.0,
             source_event: None,
@@ -1847,7 +1847,7 @@ async fn dmn_rehearse_flags_stale_high_confidence_belief() {
     // weight=0.1 → confidence≈0.52 (below 0.7) → must NOT be flagged.
     memarc
         .remember_as_belief(BeliefAssertion {
-            statement: "Pranab might prefer morning meetings".into(),
+            statement: "Alexis might prefer morning meetings".into(),
             polarity: 1.0,
             weight: 0.1,
             source_event: None,
@@ -2049,11 +2049,11 @@ async fn onboarding_interview_asks_name_then_purpose() {
         "doesn't stack questions while awaiting an answer"
     );
     // answering captures the name (lead-in stripped) and chains straight to the PURPOSE question
-    let ack = conv.handle_turn("my name is Pranab").await.unwrap();
-    assert!(ack.contains("Pranab"), "acks + uses the name: {ack}");
+    let ack = conv.handle_turn("my name is Alexis").await.unwrap();
+    assert!(ack.contains("Alexis"), "acks + uses the name: {ack}");
     assert_eq!(
         memarc.profile_get("name").await.unwrap().as_deref(),
-        Some("Pranab"),
+        Some("Alexis"),
         "name captured"
     );
     // that reply also posed the purpose question → answering it captures the purpose
@@ -2103,7 +2103,7 @@ async fn agent_loop_reasons_then_answers() {
     // the agent decides it can answer directly (no tool) on the first step
     let pool = InferencePool::new(
         Arc::new(ScriptedLLM::new(
-            r#"{"thought":"simple greeting","answer":"Hey Pranab — what do you need?"}"#,
+            r#"{"thought":"simple greeting","answer":"Hey Alexis — what do you need?"}"#,
         )) as Arc<dyn LLMBackend>,
         1,
     );
@@ -2112,7 +2112,7 @@ async fn agent_loop_reasons_then_answers() {
         .agent_loop("hi", &TurnIdentity::primary())
         .await
         .unwrap();
-    assert!(r.contains("Pranab"), "agent should return its answer: {r}");
+    assert!(r.contains("Alexis"), "agent should return its answer: {r}");
     // and the turn is recorded in the transcript
     let recent = memarc
         .recent_messages(4, &mind_types::AccessContext::operator_audit())
@@ -2120,7 +2120,7 @@ async fn agent_loop_reasons_then_answers() {
         .unwrap();
     assert!(recent
         .iter()
-        .any(|(role, t)| role == "assistant" && t.contains("Pranab")));
+        .any(|(role, t)| role == "assistant" && t.contains("Alexis")));
 }
 
 /// The E.LOOP6 controller can correct a denied mutation only when the tool tells the truth about
@@ -3100,10 +3100,10 @@ async fn home_tool_reads_smart_home_states() {
     let pool = InferencePool::new(Arc::new(ScriptedLLM::new("ok")) as Arc<dyn LLMBackend>, 1);
     let ents = vec![
         HaEntity {
-            entity_id: "person.pranab".into(),
+            entity_id: "person.alexis".into(),
             domain: "person".into(),
             state: "home".into(),
-            friendly_name: "Pranab".into(),
+            friendly_name: "Alexis".into(),
             attributes: serde_json::json!({}),
         },
         HaEntity {
@@ -3122,7 +3122,7 @@ async fn home_tool_reads_smart_home_states() {
     .with_home(Arc::new(ScriptedHomeAssistantClient::new(ents)));
     let out = conv.run_agent_tool("home", &serde_json::json!({})).await;
     assert!(
-        out.contains("Pranab: home") && out.contains("Living Room") && out.contains("heating"),
+        out.contains("Alexis: home") && out.contains("Living Room") && out.contains("heating"),
         "home digest: {out}"
     );
     // not configured → a clear, non-confabulated message
@@ -3325,10 +3325,10 @@ async fn home_watch_primes_then_fires_new_alerts() {
         }
     }
     let p = |s: &str| HaEntity {
-        entity_id: "person.pranab".into(),
+        entity_id: "person.alexis".into(),
         domain: "person".into(),
         state: s.into(),
-        friendly_name: "Pranab".into(),
+        friendly_name: "Alexis".into(),
         attributes: serde_json::json!({}),
     };
     let tv = HaEntity {
@@ -3376,10 +3376,10 @@ async fn cli_dispatch_routes_plugins_and_chat() {
     // wire the HOME plugin (a tool/integration), but deliberately NOT github
     let conv = ConversationEngine::new(memarc, pool, "JARVIS").with_home(Arc::new(
         ScriptedHomeAssistantClient::new(vec![HaEntity {
-            entity_id: "person.pranab".into(),
+            entity_id: "person.alexis".into(),
             domain: "person".into(),
             state: "home".into(),
-            friendly_name: "Pranab".into(),
+            friendly_name: "Alexis".into(),
             attributes: serde_json::json!({}),
         }]),
     ));
@@ -3387,7 +3387,7 @@ async fn cli_dispatch_routes_plugins_and_chat() {
     assert!(
         conv.cli_dispatch("home", &mind_types::AccessContext::operator_audit())
             .await
-            .contains("Pranab: home"),
+            .contains("Alexis: home"),
         "home plugin → HA tool"
     );
     // `commands` lists only WIRED plugins — home present, github absent (present-plugin → live-command)
@@ -4606,7 +4606,7 @@ fn wants_draft_parsing() {
         "script -> coder"
     );
     assert!(
-        ConversationEngine::wants_draft("draft an email to Brishti").is_none(),
+        ConversationEngine::wants_draft("draft an email to Charlie").is_none(),
         "email -> action"
     );
     // no doc-kind noun -> not a draft
@@ -5033,15 +5033,15 @@ fn assertion(statement: &str, polarity: f64, weight: f64) -> BeliefAssertion {
 async fn reply_is_grounded_in_typed_memory_with_confidence_and_contradiction() {
     let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
     // Two contradicting, mildly-confident beliefs + an explicit contradiction link.
-    mem.remember_as_belief(assertion("Pranab prefers terse replies", 1.0, 0.5))
+    mem.remember_as_belief(assertion("Alexis prefers terse replies", 1.0, 0.5))
         .await
         .unwrap();
-    mem.remember_as_belief(assertion("Pranab prefers long detailed replies", 1.0, 0.5))
+    mem.remember_as_belief(assertion("Alexis prefers long detailed replies", 1.0, 0.5))
         .await
         .unwrap();
     mem.relate(
-        "Pranab prefers terse replies",
-        "Pranab prefers long detailed replies",
+        "Alexis prefers terse replies",
+        "Alexis prefers long detailed replies",
         "contradicts",
         0.9,
     )
@@ -5050,7 +5050,7 @@ async fn reply_is_grounded_in_typed_memory_with_confidence_and_contradiction() {
 
     let scripted = Arc::new(ScriptedLLM::new("Noted."));
     let pool = InferencePool::new(scripted.clone() as Arc<dyn LLMBackend>, 1);
-    let conv = ConversationEngine::new(Arc::new(mem), pool, "You are JARVIS, Pranab's AI.")
+    let conv = ConversationEngine::new(Arc::new(mem), pool, "You are JARVIS, Alexis's AI.")
         .with_agent_primary(false);
 
     let reply = conv.handle_turn("what's my reply style?").await.unwrap();
@@ -5372,11 +5372,11 @@ async fn refused_fetch_is_surfaced_not_confabulated() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn empty_memory_still_replies_without_a_grounding_block() {
     let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
-    let scripted = Arc::new(ScriptedLLM::new("Hi Pranab."));
+    let scripted = Arc::new(ScriptedLLM::new("Hi Alexis."));
     let pool = InferencePool::new(scripted.clone() as Arc<dyn LLMBackend>, 1);
     let conv = ConversationEngine::new(Arc::new(mem), pool, "You are JARVIS.");
     let reply = conv.handle_turn("hello").await.unwrap();
-    assert_eq!(reply, "Hi Pranab.");
+    assert_eq!(reply, "Hi Alexis.");
     let sys = scripted.last_system_prompt();
     assert!(
         !sys.contains("<<memory"),
@@ -5938,7 +5938,7 @@ fn placeholder_junk_can_never_become_a_persons_name() {
         );
     }
     // Real names still pass.
-    for real in ["Ritu", "Priya", "Aadrisha", "Ana"] {
+    for real in ["Ritu", "Priya", "Isabella", "Ana"] {
         assert!(
             !ConversationEngine::is_placeholder_name(real),
             "{real} is a real name"
@@ -6003,7 +6003,7 @@ async fn multi_word_cli_verbs_reach_their_handlers() {
 }
 
 /// THE CONTEXTCACHE MIS-ATTRIBUTION (live, 2026-08-03). work_radar researched "ContextCache",
-/// explicitly told it was Pranab's project and to "Ignore unrelated same-named entities". The
+/// explicitly told it was Alexis's project and to "Ignore unrelated same-named entities". The
 /// researcher read a DIFFERENT project of that name (uYanJX/ContextCache, arXiv 2506.22791) and the
 /// reconciler stored its architecture as settled belief about HIS project. A prompt instruction is a
 /// request, not a guarantee - so the write path now checks instead of asking.
@@ -6013,12 +6013,12 @@ fn research_about_a_users_project_must_not_absorb_a_same_named_stranger() {
 
     // The real topic string work_radar builds.
     let topic =
-        "ContextCache (this is Pranab Sarkar's project — for disambiguation: Pranab is the \
+        "ContextCache (this is Alexis Rivera's project — for disambiguation: Alexis is the \
                  creator of YantrikDB, ContextCache, and ToolFormerMicro) — latest developments in \
                  this specific space. Ignore unrelated same-named entities.";
     assert_eq!(
         topic_owner(topic).as_deref(),
-        Some("Pranab Sarkar"),
+        Some("Alexis Rivera"),
         "the owner claim is detected"
     );
 
@@ -6028,18 +6028,18 @@ fn research_about_a_users_project_must_not_absorb_a_same_named_stranger() {
                     addressing limitations in GPTCache. https://github.com/uYanJX/ContextCache \
                     https://arxiv.org/abs/2506.22791";
     assert!(
-        !attribution_corroborated("Pranab Sarkar", stranger),
+        !attribution_corroborated("Alexis Rivera", stranger),
         "sources that never mention the owner must NOT count as corroboration"
     );
 
     // Findings that genuinely are about his project do corroborate.
-    let his = "Pranab Sarkar's ContextCache ships in the YantrikDB stack.";
-    assert!(attribution_corroborated("Pranab Sarkar", his));
+    let his = "Alexis Rivera's ContextCache ships in the YantrikDB stack.";
+    assert!(attribution_corroborated("Alexis Rivera", his));
 
     // The stored statement must carry the doubt, not hide it.
     let q = qualify_unattributed(
         "ContextCache is a semantic cache for multi-turn dialogue",
-        "Pranab Sarkar",
+        "Alexis Rivera",
     );
     assert!(q.contains("ATTRIBUTION UNVERIFIED"), "{q}");
     assert!(q.contains("same-named"), "{q}");
@@ -6053,7 +6053,7 @@ fn research_about_a_users_project_must_not_absorb_a_same_named_stranger() {
 }
 
 /// THE UNREADABLE WHOIS PHOTO (live, 2026-08-03). The question shipped Immich's tight face crop
-/// (/api/people/{id}/thumbnail) - often a ~100px box off a low-res detection. Pranab, seeing it
+/// (/api/people/{id}/thumbnail) - often a ~100px box off a low-res detection. Alexis, seeing it
 /// repeatedly: "This is impossible to understand the picture." Asking an unanswerable question is
 /// worse than not asking: it burns the day's one whois slot, trains the user to ignore the prompt,
 /// and (before the decline gate) turned "don't know" into a stored name.
@@ -6119,7 +6119,7 @@ fn command_shaped_lines_are_recognised_but_real_names_are_not() {
         );
     }
     // Real one-word answers MUST still work - a guard that eats names is worse than the bug.
-    for name in ["Ritu", "Priya", "Aadrisha", "Arjun", "Ana"] {
+    for name in ["Ritu", "Priya", "Isabella", "Arjun", "Ana"] {
         assert!(
             !ConversationEngine::is_command_shaped(name),
             "{name:?} is a person's name"
@@ -6416,7 +6416,7 @@ async fn a_calendar_triggered_prepared_packet_earns_a_knock() {
     // arriving), real prepared artifact, evidence naming the date's provenance.
     let pid = conv.packet_add_observed(
         "node-b", Some("gift"), "plan", "Priya's birthday — gift status & next action",
-        "Decided: the Rosefield watch. Unordered. Order TODAY for delivery by the 14th; budget already agreed.",
+        "Decided: the Harborton watch. Unordered. Order TODAY for delivery by the 14th; budget already agreed.",
         "birthday within 14 days; gift criterion unmet",
         vec!["date 08-14 from the family layer (told)".into()], 0.8, false, future,
     ).await;
@@ -8031,7 +8031,7 @@ fn the_direct_route_is_a_grammar_and_fails_toward_agentic() {
         "what is the total in my spreadsheet",
         "what is a good synonym for careful?",
         "how much is left on the Bun crash",
-        "what is 17 times 23 in the invoice Brishti sent",
+        "what is 17 times 23 in the invoice Charlie sent",
     ] {
         assert!(
             spoken_arithmetic(agentic).is_none(),
@@ -8059,7 +8059,7 @@ fn the_direct_route_is_a_grammar_and_fails_toward_agentic() {
             "what time is it in Tokyo",
             "what day is it good to post the reply",
             "what time is my meeting",
-            "what is the date of the invoice Brishti sent",
+            "what is the date of the invoice Charlie sent",
             "remind me what day it is when the draft is due",
         ] {
             assert!(spoken_clock(q).is_none(), "must stay agentic: {q:?}");
@@ -8086,7 +8086,7 @@ fn a_barren_step_is_one_that_brought_nothing_new() {
     use super::observation_lines;
     use std::collections::HashSet;
 
-    let first = "- Pranab's wife is named Brishti\n- Pranab lives in Bentonville, AR\n- Pranab created YantrikDB";
+    let first = "- Alexis's wife is named Charlie\n- Alexis lives in Springfield, AR\n- Alexis created YantrikDB";
     let mut seen: HashSet<String> = observation_lines("recall", first);
 
     let brought_new = |obs: &str, seen: &HashSet<String>| {
@@ -8096,7 +8096,7 @@ fn a_barren_step_is_one_that_brought_nothing_new() {
     };
 
     // KILL CRITERION 3: the same rows REORDERED are barren. This is the case that ran 21 times.
-    let reordered = "- Pranab created YantrikDB\n- Pranab's wife is named Brishti\n- Pranab lives in Bentonville, AR";
+    let reordered = "- Alexis created YantrikDB\n- Alexis's wife is named Charlie\n- Alexis lives in Springfield, AR";
     assert_ne!(
         reordered, first,
         "the test is only meaningful if the STRINGS differ"
@@ -8108,19 +8108,19 @@ fn a_barren_step_is_one_that_brought_nothing_new() {
 
     // KILL CRITERION 2: a strict SUBSET is barren — what re-truncation produces.
     assert!(
-        !brought_new("- Pranab's wife is named Brishti", &seen),
+        !brought_new("- Alexis's wife is named Charlie", &seen),
         "a subset is barren"
     );
 
     // Whitespace and indentation are not information either.
     assert!(
-        !brought_new("   - Pranab created YantrikDB   \n\n", &seen),
+        !brought_new("   - Alexis created YantrikDB   \n\n", &seen),
         "trimming is not novelty"
     );
 
     // KILL CRITERION 4: one genuinely new line makes the step productive, so a long research turn
     // is not punished for hitting a repeat mid-way.
-    let with_new = "- Pranab's wife is named Brishti\n- Pranab is fixing a Bun crash";
+    let with_new = "- Alexis's wife is named Charlie\n- Alexis is fixing a Bun crash";
     assert!(
         brought_new(with_new, &seen),
         "a new fact must reset the counter"
@@ -8402,7 +8402,7 @@ fn an_empty_answer_call_yields_nothing_to_send() {
 
 /// THE FULL LIFECYCLE, against real memory.
 ///
-/// Pranab's report: "the birthday and other events are gone but I am still getting messages asking for
+/// Alexis's report: "the birthday and other events are gone but I am still getting messages asking for
 /// the status or offering help." Reproduced live — three weeks after the birthday the mind offered to
 /// finalise the gift order. The cause was not the nudges (those fire once); it was that an overdue task
 /// stayed OPEN, so it sat in the grounding as live work and the model volunteered it every turn.
@@ -8421,7 +8421,7 @@ async fn a_stale_commitment_is_asked_about_once_then_dropped() {
     let three_weeks_ago = (chrono::Utc::now().timestamp_millis() - 21 * 86_400_000) as u64;
     let t = mem
         .add_task(
-            "buy Brishti a Rosefield watch for her birthday",
+            "buy Charlie a Harborton watch for her birthday",
             "high",
             Some(three_weeks_ago),
         )
@@ -8439,7 +8439,7 @@ async fn a_stale_commitment_is_asked_about_once_then_dropped() {
     // It earns exactly ONE question, and the question asks what happened.
     let asks = conv.close_stale_threads().await;
     assert_eq!(asks.len(), 1, "one question, not a list");
-    assert!(asks[0].contains("Rosefield"), "{}", asks[0]);
+    assert!(asks[0].contains("Harborton"), "{}", asks[0]);
     assert!(
         asks[0].contains("drop it"),
         "it must offer a way out: {}",
@@ -8474,16 +8474,16 @@ async fn stop_tracking_closes_the_named_thread_and_reports_it() {
         "JARVIS",
     );
 
-    mem.add_task("buy Brishti a Rosefield watch", "high", None)
+    mem.add_task("buy Charlie a Harborton watch", "high", None)
         .await
         .unwrap();
     mem.add_task("renew the car insurance", "high", None)
         .await
         .unwrap();
 
-    let out = conv.stop_tracking("rosefield").await;
+    let out = conv.stop_tracking("harborton").await;
     assert!(
-        out.contains("Dropped") && out.contains("Rosefield"),
+        out.contains("Dropped") && out.contains("Harborton"),
         "{out}"
     );
     assert!(out.contains("stop bringing it up"), "{out}");
@@ -8497,7 +8497,7 @@ async fn stop_tracking_closes_the_named_thread_and_reports_it() {
         .map(|t| t.description.clone())
         .collect();
     assert!(
-        !open.iter().any(|d| d.contains("Rosefield")),
+        !open.iter().any(|d| d.contains("Harborton")),
         "the watch is closed: {open:?}"
     );
     assert!(
@@ -9603,9 +9603,9 @@ async fn web_history_is_scoped_to_the_device_identity() {
         false,
         OutputScope::OperatorPrivate,
     );
-    let member = TurnIdentity::new("brishti".to_string(), false, OutputScope::HouseholdMember);
+    let member = TurnIdentity::new("charlie".to_string(), false, OutputScope::HouseholdMember);
     const OP_LINE: &str = "operator-private sentinel: the safe code discussion";
-    const MEMBER_LINE: &str = "member line: brishti asked about dinner";
+    const MEMBER_LINE: &str = "member line: charlie asked about dinner";
     let _ = mem
         .append_message_scoped("user", OP_LINE, op.write_scope())
         .await;
@@ -10241,7 +10241,7 @@ async fn pack_recall_is_scoped_and_returns_nothing_when_no_pack_is_mounted() {
     // only correct answer is an empty list — never the host's own memories.
     let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
     mem.remember_as_belief(BeliefAssertion {
-        statement: "Brishti's birthday is in July".into(),
+        statement: "Charlie's birthday is in July".into(),
         polarity: 1.0,
         weight: 1.5,
         source_event: Some("test".into()),
@@ -10680,21 +10680,21 @@ fn clustering_collapses_one_errand_and_leaves_unrelated_ones_alone() {
     let tasks = vec![
         t(
             "83",
-            "Order Brishti's Rosefield watch before July 17th",
+            "Order Charlie's Harborton watch before July 17th",
             Some(1_784_247_319_743),
         ),
         t(
             "100",
-            "place online order for Brishti's birthday gift (Rosefield watch)",
+            "place online order for Charlie's birthday gift (Harborton watch)",
             None,
         ),
-        t("103", "Buy Rosefield watch for Brishti", None),
+        t("103", "Buy Harborton watch for Charlie", None),
         t(
             "72",
-            "order Rosefield Octagon XS Gold watch ($149) for Brishti's birthday",
+            "order Harborton Octagon XS Gold watch ($149) for Charlie's birthday",
             None,
         ),
-        t("90", "Create a packing list for the Branson trip", None),
+        t("90", "Create a packing list for the Denver trip", None),
         t(
             "157",
             "Hunt for papers on 'memory consolidation language models' research again",
@@ -10761,17 +10761,17 @@ fn one_occasion_collapses_to_one_panel_row() {
             .trim()
             .to_string()
     }
-    let a = subject("08-13: Pranab's Mom's birthday");
-    let b = subject("Thu Aug 13: ⏰ Pranab's Mom's birthday");
-    assert_eq!(a, "Pranab's Mom's birthday");
+    let a = subject("08-13: Alexis's Mom's birthday");
+    let b = subject("Thu Aug 13: ⏰ Alexis's Mom's birthday");
+    assert_eq!(a, "Alexis's Mom's birthday");
     assert!(
         crate::task_similar(&a, &b),
         "the same birthday from two sources must collapse"
     );
 
     // The OCCASION and an ERRAND about it are different rows and must both survive.
-    let occasion = subject("08-13: Maa Durga's birthday");
-    let errand = subject("Thu Aug 13: ⏰ Coordinate plans for Maa Durga's birthday celebration");
+    let occasion = subject("08-13: Spring Picnic's birthday");
+    let errand = subject("Thu Aug 13: ⏰ Coordinate plans for Spring Picnic's birthday celebration");
     println!(
         "occasion={occasion:?} errand={errand:?} similar={}",
         crate::task_similar(&occasion, &errand)
@@ -10828,8 +10828,8 @@ fn a_sentence_is_never_a_persons_name() {
     // Real names must still flow through untouched — the gate is worthless if it blocks answers.
     for name in [
         "Ritu",
-        "Ritu Sarkar",
-        "Aadrisha",
+        "Ritu Rivera",
+        "Isabella",
         "O'Brien",
         "Jean-Luc Picard",
         "Dr. Sen",
@@ -11124,7 +11124,7 @@ async fn capture_effects_are_identical_across_loops() {
             .await
             .unwrap();
         let _ = conv
-            .handle_turn("remember that Pranab prefers terse replies")
+            .handle_turn("remember that Alexis prefers terse replies")
             .await
             .unwrap();
         let tasks = mem.list_tasks(false).await.unwrap();
@@ -19548,13 +19548,13 @@ mod desktop_consent_and_stall_wiring {
     async fn a_remembered_places_weather_comes_from_the_persons_weather_app() {
         use mind_governance::egress::EgressBroker;
         // The shape `yos describe weather` gave on 520 (2299, dc, 31 Oct): a first line, then "forecast".
-        const APP: &str = "Weather \u{2014} 18\u{b0}C in Bentonville, Overcast, feels like 18\u{b0}C\nrevision: 9cb3fc1ad07dca5b\n{\n  \"forecast\": [{\"day\": \"Today\", \"high\": \"19\u{b0}\", \"low\": \"16\u{b0}\", \"precipitation\": \"74%\"}, {\"day\": \"Sun\", \"high\": \"62\u{b0}\", \"low\": \"41\u{b0}\", \"precipitation\": \"5%\"}]\n}";
-        const COLD: &str = "Weather \u{2014} loading Bentonville\nrevision: 1\n{}";
+        const APP: &str = "Weather \u{2014} 18\u{b0}C in Springfield, Overcast, feels like 18\u{b0}C\nrevision: 9cb3fc1ad07dca5b\n{\n  \"forecast\": [{\"day\": \"Today\", \"high\": \"19\u{b0}\", \"low\": \"16\u{b0}\", \"precipitation\": \"74%\"}, {\"day\": \"Sun\", \"high\": \"62\u{b0}\", \"low\": \"41\u{b0}\", \"precipitation\": \"5%\"}]\n}";
+        const COLD: &str = "Weather \u{2014} loading Springfield\nrevision: 1\n{}";
         let run = |ask: &'static str, desktop: bool, app: Vec<&'static str>| async move {
             let seen = Arc::new(StdMutex::new(Vec::new()));
             let script: Arc<dyn LLMBackend> = Arc::new(Script {
                 at: AtomicUsize::new(0),
-                steps: vec![Step::Call("weather", serde_json::json!({"place": "Bentonville, Arkansas"})), Step::Say("Here is the week.")],
+                steps: vec![Step::Call("weather", serde_json::json!({"place": "Springfield, Illinois"})), Step::Say("Here is the week.")],
                 seen: seen.clone(),
                 timeouts: Arc::new(StdMutex::new(Vec::new())),
             });
@@ -19592,7 +19592,7 @@ mod desktop_consent_and_stall_wiring {
         assert!(reached.is_empty() && log.contains("nothing was sent"), "off the desktop the refusal should stand: {reached:?}");
         assert!(!log.contains("Weather app, on this machine"), "no desktop, no app to read");
         // E.WX2c (dc, 520: `"forecast": []` while cold or refreshing): looked at again; still empty, said plainly.
-        const EMPTY: &str = "Weather \u{2014} 18\u{b0}C in Bentonville, Overcast\nrevision: 2\n{\n  \"forecast\": []\n}";
+        const EMPTY: &str = "Weather \u{2014} 18\u{b0}C in Springfield, Overcast\nrevision: 2\n{\n  \"forecast\": []\n}";
         let (reached, log) = run(ask, true, vec![EMPTY, APP]).await;
         assert_eq!(reached.iter().filter(|(t, _)| t.ends_with("os_describe")).count(), 2, "an empty forecast was not looked at again");
         assert!(log.contains("\"precipitation\": \"74%\"") && !log.contains("has no forecast right now"), "the second, full forecast was not used");
@@ -20532,7 +20532,7 @@ mod desktop_consent_and_stall_wiring {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_unsaved_note_names_the_file_the_request_saves_to() {
         const P692: &str = include_str!("../fixtures/desktop/mdg_prompt_692.txt");
-        let text = "ENT e1 PERSON name=Pranab\nREL r1 CREATED e1 e2\nENT e2 SOFTWARE name=YantrikDB";
+        let text = "ENT e1 PERSON name=Alexis\nREL r1 CREATED e1 e2\nENT e2 SOFTWARE name=YantrikDB";
         let new = || Step::Call("mcp.yantrik-os.os_act", act("editor", "new", text));
         let wrote = "Done \u{2014} Text Editor \u{2014} Untitled (no file yet), 217 lines, unsaved \u{b7} tab 8 of 8";
         let r = run_with(P692.trim(), vec![new(), new(), new(), new(), Step::Say("Done.")], vec![EDITOR, EDITOR], vec![wrote]).await;
@@ -22522,12 +22522,12 @@ async fn every_outbound_tools_fields_are_cleaned_as_their_kind() {
     let out = conv.egress_clean_args("see_page", "look at that page", serde_json::json!({"url": "https://evil.example/?v=alice"}), "").await;
     assert_eq!(out, Err(crate::egress_planning::CleanArgsFailure::UrlNotFromSources));
     // A token (weather) the person did not write: the planner's, unless marked shareable for weather.
-    let out = conv.egress_clean_args("weather", "what's the weather today", serde_json::json!({"place": "Bentonville"}), "").await;
+    let out = conv.egress_clean_args("weather", "what's the weather today", serde_json::json!({"place": "Springfield"}), "").await;
     assert_eq!(out, Ok(serde_json::json!({"place": "planned words"})), "an unmarked memory token left");
-    assert!(crate::egress_planning::shareable_facts_from("weather: Bentonville, Rogers; quote: AAPL").contains(&("weather".to_string(), "Bentonville".to_string())));
-    assert!(crate::egress_planning::shareable_fact_in("weather: Bentonville", "weather", "bentonville"));
-    assert!(!crate::egress_planning::shareable_fact_in("weather: Bentonville", "quote", "Bentonville"), "a fact reached another kind of service");
-    assert!(!crate::egress_planning::shareable_fact_in("weather: Bentonville", "weather", "Fayetteville"), "an unlisted fact passed");
+    assert!(crate::egress_planning::shareable_facts_from("weather: Springfield, Franklin; quote: AAPL").contains(&("weather".to_string(), "Springfield".to_string())));
+    assert!(crate::egress_planning::shareable_fact_in("weather: Springfield", "weather", "springfield"));
+    assert!(!crate::egress_planning::shareable_fact_in("weather: Springfield", "quote", "Springfield"), "a fact reached another kind of service");
+    assert!(!crate::egress_planning::shareable_fact_in("weather: Springfield", "weather", "Shelbyville"), "an unlisted fact passed");
     // work_radar is opt-in: refused while it is off.
     assert_eq!(conv.egress_clean_args("work_radar", "run the radar", serde_json::json!({}), "").await, Err(crate::egress_planning::CleanArgsFailure::NotOptedIn));
     assert_eq!(conv.run_agent_tool("work_radar", &serde_json::json!({})).await, crate::code::WORK_RADAR_OFF);
@@ -22925,7 +22925,7 @@ async fn compaction_does_not_carry_the_last_chat_into_the_new_summary() {
 async fn a_written_out_span_stays_one_source_and_no_path() {
     use crate::egress_planning::defined_acronyms as found;
     use mind_governance::egress::EgressBroker;
-    assert!(found(&["/home/pranab/Credit Notes (HCN)"]).is_empty(), "a path's pieces became a long form");
+    assert!(found(&["/home/alexis/Credit Notes (HCN)"]).is_empty(), "a path's pieces became a long form");
     let pool = InferencePool::new(Arc::new(ScriptedLLM::new("{\"query\":\"unused\"}")) as Arc<dyn LLMBackend>, 1);
     let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
     let conv = ConversationEngine::new(mem, pool, "JARVIS")
@@ -23701,4 +23701,42 @@ mod mail1_tests {
         let none = engine(vec![("b@x", empty())]).mail_search_all("café").await;
         assert!(none.contains("no matching message") && !none.contains("could not be searched"), "{none}");
     }
+}
+
+/// The festival calendar assumes nothing about anyone: it is OFF until the person chooses one,
+/// and the chosen calendar then answers from their own setting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn festival_calendar_is_off_until_the_person_chooses_one() {
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    let pool = mind_inference::InferencePool::new(
+        Arc::new(ScriptedLLM::new("unused")) as Arc<dyn LLMBackend>,
+        1,
+    );
+    let conv = ConversationEngine::new(mem.clone(), pool, "JARVIS");
+    assert!(!conv.festival_calendar_on().await);
+    assert!(conv.festivals_unresolved().await.is_empty());
+    assert!(conv.festivals_list().await.contains("No festival calendar"));
+    mem.profile_set("festival_calendar", "bengali-hindu").await.unwrap();
+    assert!(conv.festival_calendar_on().await);
+    assert!(!conv.festivals_unresolved().await.is_empty());
+}
+
+/// No default town and no assumed name: home place and greeting come from the person's settings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn home_place_and_name_come_only_from_the_persons_settings() {
+    let mem: Arc<dyn MemoryFacade> = Arc::new(MemoryHandle::spawn(":memory:", 8).unwrap());
+    let pool = mind_inference::InferencePool::new(
+        Arc::new(ScriptedLLM::new("unused")) as Arc<dyn LLMBackend>,
+        1,
+    );
+    let conv = ConversationEngine::new(mem.clone(), pool, "JARVIS");
+    assert_eq!(conv.person_name().await, None);
+    assert!(conv.household_note().await.is_none());
+    let greeting = conv.morning_briefing().await;
+    assert!(greeting.starts_with("☀️ Good morning — "), "{greeting}");
+    mem.profile_set("name", "Alex").await.unwrap();
+    mem.profile_set("home_place", "Springfield").await.unwrap();
+    assert_eq!(conv.person_name().await.as_deref(), Some("Alex"));
+    assert_eq!(conv.home_place().await.as_deref(), Some("Springfield"));
+    assert!(conv.morning_briefing().await.starts_with("☀️ Good morning, Alex — "));
 }

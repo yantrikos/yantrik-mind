@@ -962,8 +962,8 @@ mod tests {
         // E.EGRESS5d: with no file, what may leave stays unset; routing still comes from the env.
         assert_eq!(person_var_from("YM_SHAREABLE_FACTS", &file, &env), Err(std::env::VarError::NotPresent), "no file: the Mind's env set what may leave");
         assert_eq!(person_var_from("YM_SEARXNG_URL", &file, &env).as_deref(), Ok("http://192.168.4.42:8888"), "no file: routing lost its endpoint");
-        std::fs::write(&file, "# person settings\nexport YM_SHAREABLE_FACTS=\"weather: Bentonville\"\nYM_WORK_RADAR=on\n").unwrap();
-        assert_eq!(person_var_from("YM_SHAREABLE_FACTS", &file, &env).as_deref(), Ok("weather: Bentonville"), "the Mind's env overrode the person");
+        std::fs::write(&file, "# person settings\nexport YM_SHAREABLE_FACTS=\"weather: Springfield\"\nYM_WORK_RADAR=on\n").unwrap();
+        assert_eq!(person_var_from("YM_SHAREABLE_FACTS", &file, &env).as_deref(), Ok("weather: Springfield"), "the Mind's env overrode the person");
         assert_eq!(person_var_from("YM_SEARXNG_URL", &file, &env), Err(std::env::VarError::NotPresent), "a person-only key absent from the file came from elsewhere");
         assert_eq!(person_var_from("YM_MAX_STEPS", &file, &env).as_deref(), Ok("40"), "an ordinary key stopped reading the env");
         // E.EGRESS5d: the browser scripts are the person's too -- an unguarded copy cannot be swapped in.
@@ -982,7 +982,7 @@ mod tests {
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
             assert_eq!(person_var_from("YM_SHAREABLE_FACTS", &file, &env), Err(std::env::VarError::NotPresent), "a file others can write was trusted");
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-            assert_eq!(person_var_from("YM_SHAREABLE_FACTS", &file, &env).as_deref(), Ok("weather: Bentonville"));
+            assert_eq!(person_var_from("YM_SHAREABLE_FACTS", &file, &env).as_deref(), Ok("weather: Springfield"));
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
             assert_eq!(person_var_from("YM_SHAREABLE_FACTS", &file, &env), Err(std::env::VarError::NotPresent), "a folder others can write was trusted");
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();

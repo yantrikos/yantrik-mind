@@ -599,10 +599,10 @@ mod tests {
     fn parse_decision_strips_think_and_never_leaks_raw_json() {
         // A think:true reasoner's <think> preamble (with braces) must not derail extraction.
         let raw = "<think>Plan: {weather, things}. I'll finish now.</think>\n\
-                   {\"action\":\"finish\",\"answer\":\"Branson is warm in July.\"}";
+                   {\"action\":\"finish\",\"answer\":\"Denver is warm in July.\"}";
         let d = parse_decision(raw);
         assert_eq!(d.action, "finish");
-        assert_eq!(d.answer, "Branson is warm in July.");
+        assert_eq!(d.answer, "Denver is warm in July.");
         // A stray extra field still yields the clean answer, never the raw JSON blob.
         let d2 = parse_decision("{\"action\":\"finish\",\"answer\":\"hi\",\"note\":\"x\"}");
         assert_eq!(d2.answer, "hi");

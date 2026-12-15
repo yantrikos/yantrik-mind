@@ -12,7 +12,7 @@ plumbing right up until they are not.
 
 ---
 
-## For Pranab
+## For the owner
 
 ### 1. ~~May the mind run the code it writes?~~ — CORRECTED: it already does
 **I had this wrong, and driving staging is what showed it.** I wrote this up as an open security
@@ -49,14 +49,14 @@ Feeding the front door is not the same as forging the store. See E.G3's correcti
 **Second item on this list I escalated wrongly** (item 1 was the first). Both times I reasoned from
 the code to "this needs a trust or environment decision" without running the thing and reading what
 it said back. Escalating feels like the careful move and therefore gets less scrutiny than acting —
-but a decision filed wrongly spends Pranab's attention and parks real work.
+but a decision filed wrongly spends the owner's attention and parks real work.
 
 ### 3. Reading 8
 Ready. Not started, because I said I would not start one without your word.
 
 ---
 
-## For Codex (and Pranab where noted)
+## For Codex (and the owner where noted)
 
 ### 4. `RecipeHost::call_tool` returns a `String` — should it carry structured metadata?
 ARCH8 gap (c), costed in ARCH8 §7. A tool's only channel back into recipe variables is its

@@ -692,8 +692,12 @@ impl super::ConversationEngine {
             .map(|b| format!("- {} (certainty {:.2})", b.statement, b.confidence))
             .collect::<Vec<_>>()
             .join("\n");
+        let reader = self
+            .person_name()
+            .await
+            .unwrap_or_else(|| "the user".to_string());
         let prompt = format!(
-            "You are drafting a {kind} about \"{subject}\" for Pranab.\n\n\
+            "You are drafting a {kind} about \"{subject}\" for {reader}.\n\n\
              FACTS — the ONLY things you know about {subject}; every claim in the {kind} must trace to one of these:\n{fact_block}\n\n\
              Write the {kind}. HARD RULES: use ONLY the facts above; never blend in adjacent or general \
              knowledge, and never invent capabilities, numbers, names, dates, or value-propositions not \

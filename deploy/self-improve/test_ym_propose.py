@@ -39,7 +39,7 @@ class FakeGate:
 class FakeMemory:
     def __init__(self, rows=None):
         self.queries = []
-        self.rows = rows if rows is not None else [{"text": "Pranab wants the composer to pick models from his providers.",
+        self.rows = rows if rows is not None else [{"text": "Alexis wants the composer to pick models from his providers.",
                                                     "domain": "yantrik-os"}]
 
     def recall(self, query, k=6):
@@ -233,8 +233,8 @@ class Private(Base):
     """E.SELF1b: the person's private memories never reach a prompt or a proposal."""
 
     ROWS = [
-        {"text": "Pranab keeps a trading journal of his positions", "domain": "finance"},
-        {"text": "RELATIONSHIP WITH PRANAB: he pushes hard on my conclusions", "domain": "people"},
+        {"text": "Alexis keeps a trading journal of his positions", "domain": "finance"},
+        {"text": "RELATIONSHIP WITH ALEXIS: he pushes hard on my conclusions", "domain": "people"},
         {"text": "his daughter starts school in August", "domain": "general"},
         {"text": "the scanner card feeds the trading dashboard", "domain": "work"},
         {"text": "the Notes app loses its scroll position when the window is resized on the Mac mini", "domain": "yantrik-os"},

@@ -606,7 +606,7 @@ impl PluginRegistry {
                  - mail_search {query}: search the FULL mailboxes of every configured account (all folders incl. archive) — bookings, receipts, confirmation numbers, senders. Results ARE the answer — never fetch links or sign-in pages from email bodies")
                 .requiring(&[Requirement::Mailbox]),
             PluginSpec::new("life_ledger", "Life chapters", "Life", Personal, &["trip_ledger", "event_ledger", "family_book"], &[],
-                "- trip_ledger {query?}: LIFE CHAPTERS mined from the photo archive (where+when+who) — list trips, or brief one ('kolkata', '2019'); trip collages available\n\
+                "- trip_ledger {query?}: LIFE CHAPTERS mined from the photo archive (where+when+who) — list trips, or brief one ('lisbon', '2019'); trip collages available\n\
                  - event_ledger {query?}: heavily-photographed DAYS related to family dates and occasions (birthday parties, pujas, ceremonies) — list or look one up; unknown days get asked about\n\
                  - family_book {year?}: the family's living biography compiled from the archive — chapters per year, open questions, exportable volume"),
             PluginSpec::new("life_rhythms", "Life rhythms", "Life", Personal, &["life_horizon", "festival_calendar", "traditions"], &[],

@@ -624,7 +624,7 @@ async function loadDevices() {
     const idesc = el("div", "card-desc"); idesc.textContent = "Mints a single-use code (15 min) that pairs a browser as this person — member scope, never operator."; imain.appendChild(idesc);
     const irow = el("div", "job-actions");
     const iinp = document.createElement("input");
-    iinp.className = "agent-input"; iinp.placeholder = "person id (e.g. brishti)"; iinp.maxLength = 24;
+    iinp.className = "agent-input"; iinp.placeholder = "person id (e.g. charlie)"; iinp.maxLength = 24;
     const ibtn = el("button"); ibtn.textContent = "Mint invite";
     const iout = el("div", "setting-key");
     ibtn.addEventListener("click", async () => {

@@ -147,7 +147,7 @@ impl WeatherClient for OpenMeteo {
                     .call()?
                     .into_json()?)
             };
-            // "Centerton, Arkansas" may not match as a comma string — fall back to the city alone.
+            // "Fairmount, Illinois" may not match as a comma string — fall back to the city alone.
             let mut geo = geocode(&place)?;
             if geo["results"].get(0).is_none() {
                 if let Some(prefix) = place.split(',').next() {
@@ -205,7 +205,7 @@ impl WeatherClient for OpenMeteo {
 /// US National Weather Service fallback: points → gridpoint forecast → daytime periods.
 /// Keyless; requires a User-Agent with contact info per NWS policy.
 fn nws_daily(lat: f64, lon: f64) -> anyhow::Result<Vec<DayForecast>> {
-    const UA: &str = "yantrik-mind (contact: developer@pranab.co.in)";
+    const UA: &str = "yantrik-mind (contact: developer@example.com)";
     let pts: serde_json::Value =
         mind_net::get(&format!("https://api.weather.gov/points/{lat:.4},{lon:.4}"))
             .set("User-Agent", UA)

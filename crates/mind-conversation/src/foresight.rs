@@ -599,7 +599,7 @@ impl super::ConversationEngine {
     pub async fn foresee(&self, subject: &str) -> String {
         let subject = subject.trim();
         if subject.len() < 2 {
-            return "Foresee what or whom? e.g. `ym foresee Walmart`, `ym foresee oil`, or `ym foresee me`.".to_string();
+            return "Foresee what or whom? e.g. `ym foresee Contoso`, `ym foresee oil`, or `ym foresee me`.".to_string();
         }
         let (ctx, is_self) = self.foresight_context(subject).await;
         if ctx.trim().is_empty() {
@@ -668,7 +668,7 @@ impl super::ConversationEngine {
         let framing = if is_self {
             "You are forecasting the USER'S OWN likely next moves and needs, so JARVIS can get ahead of them (anticipate, prepare, remind, tee up).".to_string()
         } else {
-            // Personalize the recommendation: a forecast for a Walmart engineer who's a beginner
+            // Personalize the recommendation: a forecast for a Contoso engineer who's a beginner
             // investor should not read like a consulting deck for an anonymous org.
             let mut who = String::new();
             if let Ok(Some(sp)) = self.memory.profile_get("self_profile").await {
@@ -841,7 +841,7 @@ THE PERSON YOU ARE ADVISING (make the recommendation personal to THEM, not to an
             .ok()
             .flatten()
             .unwrap_or_default();
-        let is_self = matches!(s.as_str(), "me" | "myself" | "i" | "user" | "pranab")
+        let is_self = matches!(s.as_str(), "me" | "myself" | "i" | "user")
             || (!name.is_empty() && s == name.to_lowercase());
         let mut ctx = String::new();
         if is_self {

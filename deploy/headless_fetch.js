@@ -4,8 +4,8 @@
 //
 // Tuned for JS-rendered commerce/content: waits for network-idle (so client-side content like price
 // grids loads) and SCROLLS to trigger lazy-loaded product tiles, then reads innerText. This recovers
-// friendly/mid-tier retailers (proven: Rosefield $60–$189) that the naive domcontentloaded grab missed.
-// NOTE: this does NOT beat network-level bot walls — Amazon/Walmart/Target return nothing even here;
+// friendly/mid-tier retailers (proven: Harborton $60–$189) that the naive domcontentloaded grab missed.
+// NOTE: this does NOT beat network-level bot walls — Amazon/Contoso/Target return nothing even here;
 // those need a real product API or a scraping aggregator, not a browser.
 //
 // Deploy (on the box, as root; E.NET1d: everything stays ROOT-owned and read-only to the Mind's

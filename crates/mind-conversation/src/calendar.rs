@@ -32,7 +32,7 @@ impl super::ConversationEngine {
             .await;
     }
 
-    /// `ym calendar add Dinner with Brishti on July 4` — title before the last " on ", date after
+    /// `ym calendar add Dinner with Sam on July 4` — title before the last " on ", date after
     /// (falls back to any date found in the whole text). Stored in the substrate.
     pub async fn calendar_add(&self, text: &str) -> String {
         let text = text.trim();
@@ -77,7 +77,7 @@ impl super::ConversationEngine {
             }
         }
         let Some(ms) = when else {
-            return "I couldn't find a date or time in that — try `ym calendar add Dinner with Brishti on July 4 at 7pm`.".to_string();
+            return "I couldn't find a date or time in that — try `ym calendar add Dinner with Sam on July 4 at 7pm`.".to_string();
         };
         if title.len() < 2 {
             return "What's the event? e.g. `ym calendar add Dentist on July 9`.".to_string();
@@ -384,7 +384,7 @@ Only the reminders I keep are below."
         }
         out.sort_by_key(|(ms, _, _)| *ms);
         // ONE OCCASION, ONE ROW. The three sources overlap by design — a birthday is in the people
-        // registry AND usually has a reminder attached — so the panel showed "Pranab's Mom's
+        // registry AND usually has a reminder attached — so the panel showed "Alex's Mom's
         // birthday" twice, once as "08-13: …" and once as "Thu Aug 13: ⏰ …". Two rows for one fact
         // is the panel disagreeing with itself, which costs more trust than the row is worth.
         //
@@ -675,10 +675,11 @@ Only the reminders I keep are below."
         }
         // Practicals: today's weather, for the leave-early / bring-an-umbrella note.
         if let Some(w) = &self.weather {
-            let place =
-                std::env::var("YM_WEATHER_PLACE").unwrap_or_else(|_| "Bentonville".to_string());
-            if let Ok(rep) = w.report(&place).await {
-                ctx.push_str(&format!("Weather now: {}\n", rep));
+            // No default town: with no place configured the weather note is simply left out.
+            if let Some(place) = self.home_place().await {
+                if let Ok(rep) = w.report(&place).await {
+                    ctx.push_str(&format!("Weather now: {}\n", rep));
+                }
             }
         }
         if ctx.trim().is_empty() {

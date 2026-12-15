@@ -1308,14 +1308,14 @@ print('cut off mid";
 ///
 /// This is the second time in one session a check was wired to a step that could not act on it:
 /// `pyimports` and `required_literals` were both reported to a completion pass whose mandate is
-/// only "write what is missing", and I stated twice — to Pranab and to a reviewer — that they
+/// only "write what is missing", and I stated twice — to the owner and to a reviewer — that they
 /// "reach the review round" before reading the prompt and finding they did not.
 ///
 /// The same defect sat in the dataflow. The completion write stored to `completion_url`, which
 /// NOTHING downstream reads; the review interpolates `{{project_url}}`, still holding pass one's
 /// message. Reading 7's T1 is what it cost: the review was told "server.py was cut and NOT
 /// written" while server.py sat in the deliverable at 2814 bytes, and `RESULT.md` reported that
-/// same falsehood to Pranab.
+/// same falsehood to the owner.
 ///
 /// So this asserts the DATAFLOW, not the presence of a step: whatever variable the review reads
 /// must be the one the last write before it stores into. It was watched to FAIL against

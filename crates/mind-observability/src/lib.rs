@@ -4823,7 +4823,7 @@ mod tests {
         let log = DecisionLog::open(&path);
         // Interleave two traces; reconstruction must pull out only t-a's events in order.
         let mut start = DecisionEvent::new("2026-trace-alpha", "packet_created");
-        start.trigger = Some("future_node:brishti-birthday window opened".into());
+        start.trigger = Some("future_node:charlie-birthday window opened".into());
         start.candidates = vec!["gift_scout".into(), "ask_owner".into()];
         start.rejected = vec!["ask_owner (answerable from memory)".into()];
         start.chosen = Some("gift_scout".into());
@@ -9262,7 +9262,7 @@ mod redact_tests {
         let log = DecisionLog::open(s.path());
         log.record(event("user_message", "remember the safe code is Plum Seventeen"));
         log.record(event("user_message", "the shed code is plum eighteen"));
-        log.record(event("tool_call", "weather in Bentonville"));
+        log.record(event("tool_call", "weather in Springfield"));
         let path = s.path().to_path_buf();
         let before = std::fs::read_to_string(&path).unwrap().to_ascii_lowercase();
         assert!(before.contains("plum seventeen"), "the recorder dropped the phrase itself; this test proves nothing");

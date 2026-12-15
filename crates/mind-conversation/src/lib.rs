@@ -1213,7 +1213,7 @@ fn is_personal_reminder(desc: &str) -> bool {
 /// Sparing a row with `except` used to last exactly one command: the matcher re-proposed it on the
 /// next preview, forever, because nothing recorded the judgement. A veto the tool forgets is a veto
 /// the operator has to keep re-issuing, so it is stored — keyed by the PAIR, since the ruling is
-/// about a relationship ("Brishti's birthday is not the watch errand"), not about either row alone.
+/// about a relationship ("Charlie's birthday is not the watch errand"), not about either row alone.
 const NOT_DUPLICATE_KEY: &str = "task_not_duplicate";
 
 /// Stable key for an unordered pair, so the ruling holds whichever row ends up canonical.
@@ -1228,9 +1228,9 @@ fn pair_key(a: &str, b: &str) -> String {
 /// Group open tasks into clusters of the same underlying commitment, canonical first.
 ///
 /// The store accrues a NEW task every time a commitment is mentioned again, so one errand becomes
-/// four rows — live on 2026-08-13 the same watch appeared as "Order Brishti's Rosefield watch
-/// before July 17th", "place online order for Brishti's birthday gift (Rosefield watch)", "Buy
-/// Rosefield watch for Brishti" and "order Rosefield Octagon XS Gold watch ($149)". The briefing
+/// four rows — live on 2026-08-13 the same watch appeared as "Order Charlie's Harborton watch
+/// before July 17th", "place online order for Charlie's birthday gift (Harborton watch)", "Buy
+/// Harborton watch for Charlie" and "order Harborton Octagon XS Gold watch ($149)". The briefing
 /// already hid the duplicates behind one representative, which is why they went unnoticed while
 /// staying open forever: hiding a duplicate is not resolving it.
 ///
@@ -1265,7 +1265,7 @@ pub(crate) fn cluster_tasks(
 }
 
 /// Cheap fuzzy match for reminder dedup: Jaccard over content words. Catches the many near-identical
-/// "buy Brishti a watch/gift" entries the store accrues, without merging genuinely different to-dos.
+/// "buy Charlie a watch/gift" entries the store accrues, without merging genuinely different to-dos.
 pub(crate) fn task_similar(a: &str, b: &str) -> bool {
     fn words(s: &str) -> std::collections::HashSet<String> {
         s.to_lowercase()
@@ -1281,7 +1281,7 @@ pub(crate) fn task_similar(a: &str, b: &str) -> bool {
         return a.eq_ignore_ascii_case(b);
     }
     // MUTUALLY EXCLUSIVE TOKENS VETO A MERGE, however well the rest overlaps. Word-overlap alone
-    // says "Pranab's Mom's birthday" and "Pranab's Dad's birthday" are 0.67 the same thing, and
+    // says "Alexis's Mom's birthday" and "Alexis's Dad's birthday" are 0.67 the same thing, and
     // closing one because the other was done would silently delete a real commitment about a
     // different person. The distinguishing word is the whole meaning of the row, so it outranks
     // every word they share. Same shape for the two ends of a stay: checking IN and checking OUT
@@ -1318,7 +1318,7 @@ pub(crate) fn task_similar(a: &str, b: &str) -> bool {
     }
     let inter = wa.intersection(&wb).count();
     // OVERLAP, not Jaccard. The same commitment gets re-recorded at very different lengths — "Buy
-    // Rosefield watch for Brishti" against "Order Brishti's Rosefield watch before July 17th" —
+    // Harborton watch for Charlie" against "Order Charlie's Harborton watch before July 17th" —
     // and Jaccard punishes exactly that: every extra word in the longer row grows the union and
     // drives the score down. Those two share EVERY content word of the shorter row and still
     // scored 3/7 = 0.43, under the old 0.5 bar, which is why four rows for one errand sat open for
@@ -1330,8 +1330,8 @@ pub(crate) fn task_similar(a: &str, b: &str) -> bool {
     // duplicate, and closing those together would silently delete a real commitment.
     // 0.55, measured against the live store rather than picked: the four rows of the one watch
     // errand score 1.00, 1.00, 0.62 and — the pair that sets the bar — 0.57 between "Order
-    // Brishti's Rosefield watch before July 17th" and "place online order for Brishti's birthday
-    // gift (Rosefield watch)". At 0.6 that pair splits one errand into two clusters, which is the
+    // Charlie's Harborton watch before July 17th" and "place online order for Charlie's birthday
+    // gift (Harborton watch)". At 0.6 that pair splits one errand into two clusters, which is the
     // same failure in a smaller size.
     let overlap = inter as f64 / wa.len().min(wb.len()) as f64;
     inter >= 2 && overlap >= 0.55
@@ -1845,7 +1845,7 @@ impl ConversationEngine {
                 let (tok_tx, mut tok_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
                 let fwd = tokio::spawn(async move {
                     // SNAPSHOTS, not fragments. A raw token stream splits values across sends —
-                    // an email arrives as "brishti", ".sarkar@gm", "ail.com" and no per-fragment
+                    // an email arrives as "charlie", ".rivera@gm", "ail.com" and no per-fragment
                     // redactor can see it. The forwarder accumulates the whole text, redacts the
                     // ACCUMULATION, and ships the last-360-chars tail every few tokens; the client
                     // REPLACES its tail with each snapshot. Values can never straddle a boundary,
@@ -2897,12 +2897,9 @@ fn episode_label(text: &str) -> &'static str {
         || l.contains("portfolio")
     {
         "stocks"
-    } else if l.contains("news") || l.contains("geopolit") || l.contains("bengal") {
+    } else if l.contains("news") || l.contains("geopolit") {
         "news"
-    } else if l.contains("brishti")
-        || l.contains("aadrisha")
-        || l.contains("arya")
-        || l.contains("wife")
+    } else if l.contains("wife")
         || l.contains("daughter")
         || l.contains("family")
         || l.contains(" mom")
@@ -4371,7 +4368,7 @@ fn photo_followup_strong(text: &str) -> bool {
 }
 
 /// Member-path photo intent, looser than photo_request: family members ask in event language
-/// ("get one from Aadrisha's last birthday") with no photo-noun at all. Verb + event/photo word →
+/// ("get one from Isabella's last birthday") with no photo-noun at all. Verb + event/photo word →
 /// hand the WHOLE ask to retrieval (it stop-filters and resolves people itself).
 /// E.STALL2: the longest message the mail fast-path takes; anything longer goes to the agent.
 const MAIL_QUESTION_MAX: usize = 300;
@@ -4523,7 +4520,7 @@ fn creative_request(text: &str) -> Option<String> {
     }
 }
 
-/// Detect a natural photo-retrieval ask ("send me a photo of Brishti in a red saree", "show me a
+/// Detect a natural photo-retrieval ask ("send me a photo of Charlie in a red saree", "show me a
 /// pic from the beach trip") and extract the query. Deterministic + conservative: needs an
 /// imperative-ish opener AND a photo noun, so sentences that merely mention photos pass through.
 fn photo_request(text: &str) -> Option<String> {
@@ -5030,7 +5027,7 @@ did not answer just now. Ask me again in a moment.";
 /// E.LOOP2: told to the model when the wall is spent. E.RAN1: also how compose knows it was.
 const OUT_OF_TIME_NOTE: &str = "\n(out of time for this turn \u{2014} stop calling tools and answer from the log above)";
 
-/// E.RAN1 (542, turns 74 and 76, Pranab's standard: a true, named reason): the turn ran out of time on
+/// E.RAN1 (542, turns 74 and 76, Alexis's standard: a true, named reason): the turn ran out of time on
 /// a slow model, and was told "the connection to it failed". `actions_done_line` follows this.
 pub(crate) fn out_of_time_reply(calls: usize, secs: u64) -> String {
     let so_far = if calls == 0 { "before I could do anything".to_string() } else { format!("after {calls} tool call{}", if calls == 1 { "" } else { "s" }) };
@@ -5389,7 +5386,7 @@ mod zone_tests {
     fn the_persons_time_and_any_citys_time() {
         use chrono::TimeZone;
         assert_eq!(super::zone_from(None, Some("America/Chicago")), Some(chrono_tz::America::Chicago), "the desktop's zone is used");
-        assert_eq!(super::zone_from(Some("Asia/Kolkata"), Some("America/Chicago")), Some(chrono_tz::Asia::Kolkata), "YM_TZ wins");
+        assert_eq!(super::zone_from(Some("Asia/Tokyo"), Some("America/Chicago")), Some(chrono_tz::Asia::Tokyo), "YM_TZ wins");
         assert_eq!(super::zone_from(None, Some("Mars/Base")), None, "not a zone");
         assert_eq!(super::zone_from(None, None), None, "nothing said: unchanged (UTC)");
         let at = chrono::Utc.with_ymd_and_hms(2026, 9, 28, 22, 5, 0).unwrap();
@@ -7909,9 +7906,9 @@ impl ConversationEngine {
              \"preferences\":[{{\"preference\":\"...\"}}], \
              \"commitments\":[{{\"task\":\"...\",\"due\":\"tomorrow|tonight|next week|in 3 days|in 2 hours|null\"}}], \
              \"people\":[{{\"name\":\"...\",\"aliases\":[\"nickname\"],\"relationship\":\"wife|daughter|son|friend|...\",\"facts\":[\"...\"],\"dates\":[{{\"label\":\"birthday\",\"date\":\"MM-DD or Month DD\"}}]}}]}}\n\
-             Beliefs are standalone + third-person (e.g. \"Pranab uses async Rust\"). Goals and \
+             Beliefs are standalone + third-person (e.g. \"Alexis uses async Rust\"). Goals and \
              preferences are plain text (e.g. \"learn Rust\", \"terse replies\"). Tasks are \
-             imperative (e.g. \"send Pranab the Q3 report\"). People facts are about the PERSON, not the \
+             imperative (e.g. \"send Alexis the Q3 report\"). People facts are about the PERSON, not the \
              user (e.g. \"enjoys hiking\", \"allergic to nuts\"). Use empty arrays if none.\n\
              NEVER extract a commitment from an utterance where the user is DROPPING, cancelling, or \
              declining something (\"drop the X\", \"stop tracking Y\") — a drop is the opposite of a \
@@ -8856,10 +8853,10 @@ impl ConversationEngine {
     // after that, any image — including a brand-new chat photo — is recognized by us.
 
     // ---------- THE FESTIVAL CALENDAR ----------
-    // Pranab is Hindu and Bengali (West Bengal) — the family's year is shaped by festivals whose
-    // dates FOLLOW THE LUNAR CALENDAR and move every year. So: a registry of what each festival
-    // IS (religion + activity), per-year date resolution from the web (never projecting last
-    // year's Gregorian date), and local-celebration scouting when one approaches.
+    // OFF unless the person chooses a cultural calendar (`festival_calendar` setting). Festivals
+    // on a lunar calendar FOLLOW THE MOON and move every year. So: a registry of what each
+    // festival IS, per-year date resolution from the web (never projecting last year's
+    // Gregorian date), and local-celebration scouting when one approaches.
 
     /// (name, match_word, what-it-is, duration_days). match_word ties observed event-ledger
     /// labels to the festival.
@@ -8880,7 +8877,7 @@ impl ConversationEngine {
     ];
 
     // ---------- FESTIVAL TRADITIONS + WEATHER-PLANNED DAYS ----------
-    // What the FAMILY does around each festival ("Brishti's Mahalaya photoshoot of Aadrisha") is
+    // What the PERSON does around each festival ("Sam's Mahalaya photoshoot") is
     // knowledge worth holding — and weather-dependent traditions deserve planning help: when the
     // festival comes within forecast range, score the nearby days and suggest the best ones.
 
@@ -9004,8 +9001,8 @@ impl ConversationEngine {
 
     // ---------- THE TRIP LEDGER (life chapters) ----------
     // Cross-domain fusion nobody else can do: the photo archive's EXIF timeline (when + where)
-    // joined with OUR face data (who) becomes typed LIFE CHAPTERS — "Kolkata, Dec 2019: 11 days,
-    // 340 photos, with Brishti, Maa, Baba". Deterministic mining (no vision cost): daily modal
+    // joined with OUR face data (who) becomes typed LIFE CHAPTERS — "Lisbon, Dec 2019: 11 days,
+    // 340 photos, with Sam, Mom, Dad". Deterministic mining (no vision cost): daily modal
     // city vs the year's home city → away-bursts → trips. Every chapter carries provenance.
 
     // ---------- LIVING MEMORY ----------
@@ -9644,7 +9641,7 @@ pub(crate) fn forget_report(forgotten: usize, residual: usize, needle: &str) -> 
             "consolidate" | "dedupe" => {
                 // `apply except task:70 task:102` — the matcher PROPOSES, the operator DISPOSES.
                 // No word-similarity heuristic is ever going to be right enough to close someone's
-                // commitments unsupervised (the first live preview offered to close "Pranab's Dad's
+                // commitments unsupervised (the first live preview offered to close "Alexis's Dad's
                 // birthday" as a duplicate of his Mom's), so the veto is part of the feature rather
                 // than an admission that it is broken.
                 let raw = rest.trim();
@@ -9722,7 +9719,7 @@ pub(crate) fn forget_report(forgotten: usize, residual: usize, needle: &str) -> 
             // --- family/people layer: living per-person profiles kept current from conversation ---
             "family" if rest.trim().starts_with("set ") => {
                 // family set <name…> birthday|anniversary <MM-DD|July 23|clear> | relationship <rel>
-                // The FIELD KEYWORD is the separator, so multi-word names ("Brishti's Mom") work.
+                // The FIELD KEYWORD is the separator, so multi-word names ("Charlie's Mom") work.
                 let body = rest.trim().trim_start_matches("set").trim();
                 let mut parsed: Option<(String, String, String)> = None;
                 for field in ["birthday", "anniversary", "relationship"] {
@@ -11294,7 +11291,7 @@ WINDOW: all-time, latest 200
             }
             // --- foresight: model any entity (or you) → predict next moves → recommend, self-scored ---
             "foresee" | "forecast" | "predict" | "anticipate" if !rest.is_empty() => self.foresee(&rest).await,
-            "foresee" | "forecast" | "predict" | "anticipate" => "Foresee what or whom? e.g. `ym foresee Walmart`, `ym foresee oil`, or `ym foresee me`.".to_string(),
+            "foresee" | "forecast" | "predict" | "anticipate" => "Foresee what or whom? e.g. `ym foresee Contoso`, `ym foresee oil`, or `ym foresee me`.".to_string(),
             "about" | "who" if !rest.is_empty() => self.person_about(&rest).await,
             "about" | "who" => "Who? e.g. `ym about wife`. (`ym family` lists everyone I track.)".to_string(),
             "forget" if !rest.is_empty() => self.forget_person(&rest).await,
@@ -11711,7 +11708,7 @@ WINDOW: all-time, latest 200
                 .unwrap_or_else(|| "Usage: `ym learn <topic>`".to_string()),
             "learning" => self.learning_view(&TurnIdentity::primary()).await,
             "study" | "profileof" if !rest.is_empty() => self.learn_profile(&rest).await,
-            "study" | "profileof" => "Give me a link and I'll go learn about you (I'll follow your profiles too). e.g. `ym study https://pranab.co.in`".to_string(),
+            "study" | "profileof" => "Give me a link and I'll go learn about you (I'll follow your profiles too). e.g. `ym study https://example.com`".to_string(),
             "profile" | "aboutme" | "whoami" => {
                 if matches!(rest.to_lowercase().as_str(), "refresh" | "update" | "recheck") {
                     self.refresh_profile().await.unwrap_or_else(|| "Nothing new to add to your profile right now.".to_string())
@@ -16855,10 +16852,10 @@ LIVE PRICES (already fetched — state these; do NOT say you will go and get the
         // This path reaches no tool, and it concluded from that that it HAS no capabilities. One
         // live conversation produced four false refusals in four consecutive turns: no market feed
         // (it has quote), cannot watch video (it watched a trading desk that afternoon), no access
-        // to Walmart's figures (it has search and web_fetch), twice.
+        // to Contoso's figures (it has search and web_fetch), twice.
         //
         // Earlier fixes here added the missing DATA one domain at a time — prices, then a note that
-        // it can watch video. That cannot keep up: the next question was Walmart's debt, and the one
+        // it can watch video. That cannot keep up: the next question was Contoso's debt, and the one
         // after would have been something else. So the fast path is allowed to fail and the failure
         // is caught: a refusal is not delivered, the question is re-run where the tools are.
         //
@@ -18763,8 +18760,8 @@ mod turn_routing_regressions {
     /// The prompt names the place in words a model uses for "here" and local weather.
     #[test]
     fn the_prompt_says_where_the_computer_is() {
-        let line = machine_place_sentence("Bentonville, Arkansas, US (America/Chicago)");
-        assert!(line.starts_with(" This computer is in Bentonville, Arkansas, US"), "{line}");
+        let line = machine_place_sentence("Springfield, Illinois, US (America/Chicago)");
+        assert!(line.starts_with(" This computer is in Springfield, Illinois, US"), "{line}");
         assert!(line.contains("local weather"), "{line}");
     }
 

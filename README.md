@@ -137,7 +137,7 @@ cargo build
 cargo run -p mind-core
 
 # in-REPL commands
-:remember + Pranab prefers terse replies   # assert a belief
+:remember + Alexis prefers terse replies   # assert a belief
 :beliefs                                    # list all beliefs ranked by confidence
 :beliefs rust                              # filter to beliefs about Rust
 :conflicts                                  # list open contradictions
@@ -156,3 +156,14 @@ See [BUILD.md](BUILD.md) for the architecture, module map, concurrency rules, an
 The harm-gate adversarial corpus (`crates/mind-governance`) must never be weakened — any new denial test passing `Allow` is a build break.
 
 Do not submit changes to `crates/mind-governance` without a paired adversarial corpus extension and a passing `deny_is_stable_under_perturbation` run.
+
+## Personal settings (nothing is assumed about you)
+
+The Mind makes no assumption about who you are. Things it can use come from your own settings or memory:
+
+| Setting | Used for |
+|---|---|
+| `name` (profile) / `YM_USER_NAME` | the greeting and prompts; no name is used when unset |
+| `home_place` (profile) / `YM_WEATHER_PLACE` | weather, travel origin; with none set the weather note is skipped |
+| `household` (profile) | who travels or celebrates with you, e.g. "two adults and a child" |
+| `festival_calendar` (profile) / `YM_FESTIVAL_CALENDAR` | a cultural festival calendar you choose (currently `bengali-hindu`); OFF by default |

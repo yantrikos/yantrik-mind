@@ -511,7 +511,7 @@ mod tests {
     #[test]
     fn share_volume_is_not_liquidity_but_dollar_volume_is() {
         // Both were in the live most-actives list at the same minute. HUIZ traded 65 MILLION shares
-        // and MMA 76 million — more than Walmart — and neither is a position anyone could leave.
+        // and MMA 76 million — more than Contoso — and neither is a position anyone could leave.
         let huiz = Mover {
             symbol: "HUIZ".into(),
             price: 2.24,
@@ -535,7 +535,7 @@ mod tests {
         assert!(matches!(tradeable(&mma, &b), Err(Reject::TooCheap { .. })));
         assert!(
             tradeable(&wmt, &b).is_ok(),
-            "Walmart down 9 percent on 2.4 billion dollars is the trade"
+            "Contoso down 9 percent on 2.4 billion dollars is the trade"
         );
     }
 

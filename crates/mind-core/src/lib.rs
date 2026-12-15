@@ -1174,12 +1174,12 @@ mod tests {
 
         // assert two contradicting beliefs + a link via the REPL
         assert!(
-            matches!(handle_line(":remember + Pranab likes coffee", &mem, &conv).await, Outcome::Said(s) if s.contains("confidence"))
+            matches!(handle_line(":remember + Alexis likes coffee", &mem, &conv).await, Outcome::Said(s) if s.contains("confidence"))
         );
-        handle_line(":remember + Pranab hates coffee", &mem, &conv).await;
+        handle_line(":remember + Alexis hates coffee", &mem, &conv).await;
         mem.relate(
-            "Pranab likes coffee",
-            "Pranab hates coffee",
+            "Alexis likes coffee",
+            "Alexis hates coffee",
             "contradicts",
             0.9,
         )

@@ -10434,7 +10434,7 @@ mod lane_experiment {
     /// two-lane pump and once against a forced single-FIFO classification (Cmd::lane() ->
     /// always Interactive) to record both sides of the comparison in the experiment ledger.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore]
+    #[ignore = "latency experiment: seeds a large store, slow; run manually"]
     async fn experiment_bulk_op_does_not_delay_live_reads() {
         let dir = mind_types::scratch::dir("lane_exp");
         let _ = std::fs::remove_dir_all(&dir);

@@ -2513,7 +2513,7 @@ impl super::ConversationEngine {
 
         // THE CODE FIRST. A subject with no repository cannot be studied, however much the web
         // says about its name -- and searching the name is what produced eight weeks of
-        // "Pranab is the creator of ..." instead of anything about the project.
+        // "<owner> is the creator of ..." instead of anything about the project.
         let repo_url = self.repo_for_subject(&subject).await;
         let head = match &repo_url {
             Some(url) => {
@@ -2565,10 +2565,15 @@ impl super::ConversationEngine {
                 let context = if ident.is_empty() {
                     String::new()
                 } else {
-                    format!(
-                        " (this is Pranab Sarkar's project — for disambiguation: {})",
-                        ident.join("; ")
-                    )
+                    // The owner's name comes from their own settings or memory; with none
+                    // known the clause names no one.
+                    match self.person_name().await {
+                        Some(n) => format!(
+                            " (this is {n}'s project — for disambiguation: {})",
+                            ident.join("; ")
+                        ),
+                        None => format!(" (for disambiguation: {})", ident.join("; ")),
+                    }
                 };
                 let code_ctx = self.code_context_for(&subject).await;
                 let moved = prior

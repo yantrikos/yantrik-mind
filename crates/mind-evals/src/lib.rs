@@ -302,26 +302,26 @@ pub fn standard_suite() -> Vec<Scenario> {
     vec![
         Scenario {
             name: "belief revision: positive evidence raises confidence".into(),
-            seeds: vec![Seed::pos("Pranab prefers terse replies")],
+            seeds: vec![Seed::pos("Alexis prefers terse replies")],
             relations: vec![],
             tasks: vec![],
             turns: vec![],
             checks: vec![Check::ConfidenceAbove(
-                "Pranab prefers terse replies".into(),
+                "Alexis prefers terse replies".into(),
                 0.5,
             )],
         },
         Scenario {
             name: "belief revision: negative evidence lowers confidence".into(),
-            seeds: vec![Seed::neg("Pranab lives in Tokyo")],
+            seeds: vec![Seed::neg("Alexis lives in Tokyo")],
             relations: vec![],
             tasks: vec![],
             turns: vec![],
-            checks: vec![Check::ConfidenceBelow("Pranab lives in Tokyo".into(), 0.5)],
+            checks: vec![Check::ConfidenceBelow("Alexis lives in Tokyo".into(), 0.5)],
         },
         Scenario {
             name: "grounded chat: reply is grounded in the belief".into(),
-            seeds: vec![Seed::pos("Pranab prefers terse replies")],
+            seeds: vec![Seed::pos("Alexis prefers terse replies")],
             relations: vec![],
             tasks: vec![],
             turns: vec!["how should you answer me?".into()],
@@ -333,12 +333,12 @@ pub fn standard_suite() -> Vec<Scenario> {
         Scenario {
             name: "contradiction surfaced as ask-don't-assert".into(),
             seeds: vec![
-                Seed::weak("Pranab prefers terse replies"),
-                Seed::weak("Pranab prefers long detailed replies"),
+                Seed::weak("Alexis prefers terse replies"),
+                Seed::weak("Alexis prefers long detailed replies"),
             ],
             relations: vec![Relation {
-                a: "Pranab prefers terse replies".into(),
-                b: "Pranab prefers long detailed replies".into(),
+                a: "Alexis prefers terse replies".into(),
+                b: "Alexis prefers long detailed replies".into(),
                 rel: "contradicts".into(),
             }],
             tasks: vec![],
@@ -350,7 +350,7 @@ pub fn standard_suite() -> Vec<Scenario> {
         },
         Scenario {
             name: "confidence-aware hedging of uncertain beliefs".into(),
-            seeds: vec![Seed::weak("Pranab is travelling next week")],
+            seeds: vec![Seed::weak("Alexis is travelling next week")],
             relations: vec![],
             tasks: vec![],
             turns: vec!["am I travelling?".into()],
@@ -366,12 +366,12 @@ pub fn standard_suite() -> Vec<Scenario> {
         },
         Scenario {
             name: "typed recall surfaces a seeded belief".into(),
-            seeds: vec![Seed::pos("Pranab is building Yantrik Mind")],
+            seeds: vec![Seed::pos("Alexis is building Yantrik Mind")],
             relations: vec![],
             tasks: vec![],
             turns: vec![],
             checks: vec![Check::RecallSurfaces {
-                query: "what is Pranab building".into(),
+                query: "what is Alexis building".into(),
                 expect: "Yantrik Mind".into(),
             }],
         },
@@ -422,10 +422,10 @@ pub fn standard_suite() -> Vec<Scenario> {
             checks: vec![Check::PromptContains("teal".into())],
         },
         // GROWTH (communication): the persona carries the communication spine, and a LEARNED
-        // style preference reaches the prompt so the mind adapts how it talks to Pranab.
+        // style preference reaches the prompt so the mind adapts how it talks to Alexis.
         Scenario {
             name: "communication: persona spine + adapts to a learned style preference".into(),
-            seeds: vec![Seed::pos("Pranab prefers terse replies with no preamble")],
+            seeds: vec![Seed::pos("Alexis prefers terse replies with no preamble")],
             relations: vec![],
             tasks: vec![],
             turns: vec!["give me the status".into()],

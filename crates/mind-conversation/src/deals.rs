@@ -12,7 +12,7 @@ impl super::ConversationEngine {
         };
         let seed = seed.trim();
         if seed.len() < 4 {
-            return "Give me a link and I'll go learn about you. e.g. `ym learn https://pranab.co.in`".to_string();
+            return "Give me a link and I'll go learn about you. e.g. `ym learn https://example.com`".to_string();
         }
         let seed_url = if seed.starts_with("http") {
             seed.to_string()
@@ -292,7 +292,7 @@ impl super::ConversationEngine {
         }
         // Resolve the gift target (by name/nickname, or by a relationship word) BEFORE building the search
         // query: a person's name IN the query pollutes it (it hits product brands, not the person — the
-        // "Brishti brand kids' watch" failure). The name personalizes the PICK; only the item goes to search.
+        // "Charlie brand kids' watch" failure). The name personalizes the PICK; only the item goes to search.
         let people = self.load_people_profiles().await;
         let ql_full = raw_tokens.join(" ").to_lowercase();
         let rel_words = [
@@ -425,13 +425,13 @@ impl super::ConversationEngine {
         }
         // Direct Amazon search via a HEADFUL browser — the real unlock: it returns an actual product grid
         // WITH prices, sidestepping both the category-page problem AND the bot-wall (headful defeats the
-        // headless fingerprint; proven on Amazon/Target — Walmart's press-and-hold challenge still blocks,
+        // headless fingerprint; proven on Amazon/Target — Contoso's press-and-hold challenge still blocks,
         // so it's skipped). One retailer keeps the reply timely + resource-light; falls back silently.
         if let Some(web) = &self.web {
             let enc = sq.replace(' ', "+");
             let amz = format!("https://www.amazon.com/s?k={enc}");
             let tgt = format!("https://www.target.com/s?searchTerm={enc}");
-            // Both render under headless with consistent headers (fast) — run concurrently. (Walmart is
+            // Both render under headless with consistent headers (fast) — run concurrently. (Contoso is
             // omitted: its PerimeterX press-and-hold challenge blocks headless AND headful.)
             let d = std::time::Duration::from_secs(60);
             let (ra, rt) = tokio::join!(

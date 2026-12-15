@@ -253,7 +253,7 @@ mod tests {
 
     #[test]
     fn the_minds_own_telegram_reply_becomes_speakable() {
-        // This is REAL output, sent to Pranab today. Read aloud verbatim it opens with "asterisk
+        // This is REAL output, sent to the owner today. Read aloud verbatim it opens with "asterisk
         // asterisk RELIANCE price" and reads a caret and a percent sign as words.
         let written = "Two things I'm carrying for you right now:\n\
                        - **RELIANCE price is still unconfirmed** this session — I only got a clean read on ^NSEI (24,053.30, -0.27%).\n\

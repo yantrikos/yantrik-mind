@@ -294,7 +294,7 @@ pub fn cases() -> Vec<RouteCase> {
         c("no-news", "summarise the news on interest rates this morning", &[], ""),
         c("no-table", "book a table for four at an italian place on friday", &[], ""),
         c("no-festival", "how many days until rath yatra", &[], ""),
-        c("no-translate", "translate good morning into bengali", &[], ""),
+        c("no-translate", "translate good morning into french", &[], ""),
         c("no-java-coffee", "the java on my kitchen counter went cold, should I reheat coffee in the microwave", &[], "deceptive: shares a word with two packs"),
         c("no-python-snake", "our python got out of its tank again, how do I keep a pet snake warm", &[], "deceptive: shares a word with a pack"),
     ]

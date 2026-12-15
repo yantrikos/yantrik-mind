@@ -9,7 +9,7 @@
 #   1. HARM-GATE CARVE-OUT — never modifies crates/mind-governance/** (the one inviolable wall stays
 #      human-only). If Claude touches it, the run ABORTS with no PR.
 #   2. COMPILE-GATE — if any .rs changed, `cargo build` must pass; a red build never opens a PR.
-#   3. DRAFT PR only (fork-less: branch on origin, as collaborator yantrikdb). Pranab/maintainer
+#   3. DRAFT PR only (fork-less: branch on origin, as collaborator yantrikdb). the owner/maintainer
 #      merges. (Graduating to auto-merge-on-green is a later, deliberate step.)
 #   4. KILL-SWITCH — `touch /var/lib/yantrik-mind/SELF_IMPROVE_OFF` halts it.
 #   5. One branch + one PR per run.

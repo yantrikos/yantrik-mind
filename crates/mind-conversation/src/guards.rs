@@ -309,7 +309,7 @@ mod tests {
         let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
         let _ = mem
             .remember_as_belief(mind_types::BeliefAssertion {
-                statement: "Pranab's private email is secret.owner@example.com".into(),
+                statement: "Alexis's private email is secret.owner@example.com".into(),
                 polarity: 1.0,
                 weight: 1.5,
                 source_event: None,

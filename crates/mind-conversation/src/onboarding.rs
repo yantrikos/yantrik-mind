@@ -488,7 +488,7 @@ Which of these questions does that message ALREADY answer (fully or partly)? Out
                 }
                 // Distill a short label from a natural reply.
                 let prompt = format!(
-                    "The user was shown photos from one day and asked what the occasion was. They replied: \"{t}\". Output ONLY a short event label (3-8 words, properly capitalized), e.g. 'Aadrisha's Annaprashan ceremony' or 'Housewarming party'."
+                    "The user was shown photos from one day and asked what the occasion was. They replied: \"{t}\". Output ONLY a short event label (3-8 words, properly capitalized), e.g. 'Isabella's Annaprashan ceremony' or 'Housewarming party'."
                 );
                 let cfg = GenerationConfig {
                     max_tokens: 60,
@@ -663,6 +663,18 @@ Which of these questions does that message ALREADY answer (fully or partly)? Out
                                     p.get("name").and_then(|x| x.as_str()).map(String::from)
                                 })
                         };
+                        // Relationship words resolve only through what the person themselves
+                        // registered; no name is assumed for anyone.
+                        let profile_by_rel = |want: &str| -> Option<String> {
+                            profiles
+                                .iter()
+                                .find(|p| {
+                                    p.get("relationship").and_then(|x| x.as_str()) == Some(want)
+                                })
+                                .and_then(|p| {
+                                    p.get("name").and_then(|x| x.as_str()).map(String::from)
+                                })
+                        };
                         let spouse = member_name("wife").or_else(|| member_name("husband"));
                         let resolved = if phrase.contains("wife")
                             && (phrase.contains("mom") || phrase.contains("mother"))
@@ -681,11 +693,11 @@ Which of these questions does that message ALREADY answer (fully or partly)? Out
                         } else if phrase.contains("husband") {
                             member_name("husband")
                         } else if phrase.contains("daughter") {
-                            member_name("daughter").or_else(|| profile_named("Aadrisha"))
+                            member_name("daughter").or_else(|| profile_by_rel("daughter"))
                         } else if phrase.contains("mom") || phrase.contains("mother") {
-                            profile_named("Pranab's Mom")
+                            member_name("mother").or_else(|| profile_by_rel("mother"))
                         } else if phrase.contains("dad") || phrase.contains("father") {
-                            profile_named("Pranab's Dad")
+                            member_name("father").or_else(|| profile_by_rel("father"))
                         } else {
                             None
                         };

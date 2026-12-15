@@ -637,8 +637,8 @@ async fn serve(
     }
 }
 
-/// Where the desktop says the computer is, from a turn's context, in words: "Bentonville,
-/// Arkansas, US (America/Chicago)". `None` when the context says nothing about a place.
+/// Where the desktop says the computer is, from a turn's context, in words: "Springfield,
+/// Illinois, US (America/Chicago)". `None` when the context says nothing about a place.
 fn machine_place(context: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(context).ok()?;
     let machine = &v["machine"];
@@ -821,8 +821,8 @@ mod machine_place_tests {
 
     #[test]
     fn the_desktop_context_becomes_a_place_in_words() {
-        let ctx = r#"{"machine":{"place":{"city":"Bentonville","region":"Arkansas","country":"US"},"timezone":"America/Chicago"}}"#;
-        assert_eq!(machine_place(ctx).as_deref(), Some("Bentonville, Arkansas, US (America/Chicago)"));
+        let ctx = r#"{"machine":{"place":{"city":"Springfield","region":"Illinois","country":"US"},"timezone":"America/Chicago"}}"#;
+        assert_eq!(machine_place(ctx).as_deref(), Some("Springfield, Illinois, US (America/Chicago)"));
         let partial = r#"{"machine":{"place":{"city":"Pune","region":"","country":"IN"}}}"#;
         assert_eq!(machine_place(partial).as_deref(), Some("Pune, IN"));
     }

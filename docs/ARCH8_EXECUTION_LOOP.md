@@ -172,7 +172,7 @@ not one of them reads as a bug in review — which is precisely the problem.
 | `plan_file_set`: "one path, one file" | a repeated path is ambiguous; refusing is honest | the model emitted `run.sh` twice and the **entire build was discarded** — no artifact, a near-zero in a graded leg |
 | the sandbox masks the mind's state dir | correct, and the whole point of a sandbox | the forge's syntax check `open()`ed a path in that directory from inside, so it **failed every python file it ever built**, and a venture was killed for "fails to execute" on a file never executed |
 | the completion pass writes only missing-or-cut files | sensible for what it was built for | it was the **only** step receiving mechanical defect findings, which it had no mandate to act on, making two shipped detectors inert |
-| `/cli` dispatches as a user turn | correct — a mis-routed mutation must never hide from the activity clock | every diagnostic became **Pranab's activity**, so the pattern loop wrote a belief about him from my debugging, and knock could never see presence |
+| `/cli` dispatches as a user turn | correct — a mis-routed mutation must never hide from the activity clock | every diagnostic became **the owner's activity**, so the pattern loop wrote a belief about him from my debugging, and knock could never see presence |
 
 **The tell.** Each rule is a local invariant stated without its caller in view. Review asks *"is
 this code right?"* and each passes. The question that finds them is **"what happens when this runs
@@ -199,7 +199,7 @@ before the thing measured, and especially when the verdict is confident.
 
 ## §9 — How other agents actually work, and the one number that separates them
 
-Pranab set this as a challenge: *find out how everyone is doing things and make sure the deliverable is reached, then optimise ours.* What follows separates what was **measured** from what is **impression**, because the most expensive error of the day was treating the second as the first.
+The owner set this as a challenge: *find out how everyone is doing things and make sure the deliverable is reached, then optimise ours.* What follows separates what was **measured** from what is **impression**, because the most expensive error of the day was treating the second as the first.
 
 ### What was measured
 

@@ -140,13 +140,17 @@ impl super::ConversationEngine {
         let mut lines: Vec<String> = Vec::new();
         let mut learned = 0usize;
         // 1. Profile facts → beliefs.
+        let who = self
+            .person_name()
+            .await
+            .unwrap_or_else(|| "The user".to_string());
         if let Ok(p) = fb.profile().await {
             if let Some(b) = p.get("birthday").and_then(|x| x.as_str()) {
                 let _ = self
                     .memory
                     .remember_as_belief(BeliefAssertion {
                         statement: format!(
-                            "Pranab's own birthday is {b} (from his Facebook profile)"
+                            "{who}'s own birthday is {b} (from their Facebook profile)"
                         ),
                         polarity: 1.0,
                         weight: 1.0,
@@ -164,7 +168,7 @@ impl super::ConversationEngine {
                 let _ = self
                     .memory
                     .remember_as_belief(BeliefAssertion {
-                        statement: format!("Pranab's hometown is {h}"),
+                        statement: format!("{who}'s hometown is {h}"),
                         polarity: 1.0,
                         weight: 0.9,
                         source_event: Some("facebook".into()),
@@ -174,7 +178,7 @@ impl super::ConversationEngine {
                 learned += 1;
             }
         }
-        // 2. Likes → interest beliefs (and the Brishti creator-page enrichment).
+        // 2. Likes → interest beliefs (and the Charlie creator-page enrichment).
         if let Ok(l) = fb.likes(25).await {
             let mut names: Vec<String> = Vec::new();
             for like in l
@@ -194,7 +198,7 @@ impl super::ConversationEngine {
                     .memory
                     .remember_as_belief(BeliefAssertion {
                         statement: format!(
-                            "Pranab follows \"{}\" on Facebook ({cat})",
+                            "{who} follows \"{}\" on Facebook ({cat})",
                             name.trim()
                         ),
                         polarity: 1.0,
@@ -204,31 +208,6 @@ impl super::ConversationEngine {
                     })
                     .await;
                 learned += 1;
-            }
-            // The wife's creator page, pinned to her profile as a fact.
-            if names.iter().any(|n| n.to_lowercase().contains("brishti")) {
-                let mut store = self.load_people_profiles().await;
-                if let Some(idx) = store.iter().position(|p| {
-                    p.get("relationship")
-                        .and_then(|x| x.as_str())
-                        .is_some_and(|r| r.contains("wife"))
-                }) {
-                    let mut facts = store[idx]
-                        .get("facts")
-                        .and_then(|x| x.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    let fact = "Runs the \"World Of Brishti\" digital-creator page on Facebook";
-                    if !facts
-                        .iter()
-                        .any(|f| f.as_str().is_some_and(|s| s.contains("World Of Brishti")))
-                    {
-                        facts.push(serde_json::json!(fact));
-                        store[idx]["facts"] = serde_json::json!(facts);
-                        self.save_people_profiles(&store).await;
-                        lines.push("pinned Brishti's creator page to her profile".to_string());
-                    }
-                }
             }
             lines.push(format!("{} liked pages mined for interests", names.len()));
         }
@@ -379,7 +358,7 @@ impl super::ConversationEngine {
             let d = self.analyze_image_bytes(bytes, "image/jpeg", q).await;
             let d1: String = d.lines().next().unwrap_or("").chars().take(160).collect();
             if d1.len() > 5 {
-                // Ground each line in WHO is in the photo (saved face data) — "Brishti + Aadrisha,
+                // Ground each line in WHO is in the photo (saved face data) — "Charlie + Isabella,
                 // porch, autumn" teaches far more than "two people outside".
                 let (who, _) = sources[*i].people_in(&a.id).await;
                 let mut line = String::new();
@@ -531,7 +510,7 @@ impl super::ConversationEngine {
         None
     }
 
-    /// PHOTO RETRIEVAL — "send me a photo of Brishti in a red saree" → find the actual image and
+    /// PHOTO RETRIEVAL — "send me a photo of Charlie in a red saree" → find the actual image and
     /// ship it to the home channel. Person terms resolve via face-aware sources; extra descriptors
     /// are vision-screened (LOCAL) against candidates so the photo genuinely matches. Honest when
     /// nothing matches — never sends a wrong photo claiming it fits.
@@ -571,7 +550,7 @@ impl super::ConversationEngine {
         .iter()
         .any(|w| ql.contains(w));
         let fm = self.face_names().await;
-        // Collect EVERY known person the ask mentions ("me and Brishti at the beach") — and ground
+        // Collect EVERY known person the ask mentions ("me and Charlie at the beach") — and ground
         // our/us/we/my (+ "of me"-style phrases, NOT the "show me" filler) to the user's own face,
         // so "our wedding" filters to photos he's actually in.
         let self_name = match speaker {

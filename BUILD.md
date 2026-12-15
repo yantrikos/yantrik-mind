@@ -3,7 +3,7 @@
 The most powerful companion we can build, ground-up, on the **YantrikDB typed-memory moat**. This is the working build doc; the full rationale is in `C:/Users/sync/.claude/plans/jazzy-seeking-porcupine.md`, and the task board is **saga project `yantrik-mind` (id 3)**, epics 43–49.
 
 ## The bet
-Everyone else (OpenClaw, hermes) stores memory as flat markdown + vector/FTS RAG. We build on YantrikDB's **typed cognitive graph** — beliefs with Bayesian revision, contradiction detection, consolidation, working-set attention, a shared identity chain — so the companion's memory *thinks*. The job is to **cash in a moat that's already built** (in `yantrikdb-core`) and wrap it in a clean architecture, taking the proven transport/UX patterns from OpenClaw/hermes. Telos: ASI who is Pranab's friend + extension, governed by ONE inviolable harm-gate ("no rope as long as it's not harming anyone").
+Everyone else (OpenClaw, hermes) stores memory as flat markdown + vector/FTS RAG. We build on YantrikDB's **typed cognitive graph** — beliefs with Bayesian revision, contradiction detection, consolidation, working-set attention, a shared identity chain — so the companion's memory *thinks*. The job is to **cash in a moat that's already built** (in `yantrikdb-core`) and wrap it in a clean architecture, taking the proven transport/UX patterns from OpenClaw/hermes. Telos: ASI who is the owner's friend + extension, governed by ONE inviolable harm-gate ("no rope as long as it's not harming anyone").
 
 ## Quick start
 ```

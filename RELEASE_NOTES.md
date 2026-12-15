@@ -46,7 +46,7 @@ The new `:beliefs` REPL command (and its Telegram `/beliefs` equivalent) lets yo
 ```
 :beliefs
 • The latest stable Rust version is 1.96.0. (0.81)
-• Pranab prefers terse replies (0.74)
+• Alexis prefers terse replies (0.74)
 • ...
 
 :beliefs rust

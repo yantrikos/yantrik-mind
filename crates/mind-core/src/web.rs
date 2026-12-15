@@ -2202,7 +2202,7 @@ mod tests {
             let mut inv = PENDING_INVITES.lock().unwrap();
             inv.push(super::MemberInvite {
                 code: "LIVE-CODE".into(),
-                person: "brishti".into(),
+                person: "charlie".into(),
                 expires_ms: now + 60_000,
             });
             inv.push(super::MemberInvite {
@@ -2232,7 +2232,7 @@ mod tests {
                 .position(|i| ct_str_eq("LIVE-CODE", &i.code))
                 .unwrap();
             let taken = inv.remove(pos);
-            assert_eq!(taken.person, "brishti", "the invite is bound to its person");
+            assert_eq!(taken.person, "charlie", "the invite is bound to its person");
             assert!(
                 inv.iter()
                     .position(|i| ct_str_eq("LIVE-CODE", &i.code))
@@ -2268,7 +2268,7 @@ mod tests {
         PENDING_INVITES.lock().unwrap().clear();
         PENDING_INVITES.lock().unwrap().push(super::MemberInvite {
             code: "INVITE-99".into(),
-            person: "brishti".into(),
+            person: "charlie".into(),
             expires_ms: now_ms() + 60_000,
         });
 
@@ -2291,7 +2291,7 @@ mod tests {
         // (a) the real redemption: Member role, correct person, member scope end to end.
         let (name, secret) =
             super::redeem_code(&store, "INVITE-99", "ignored").expect("invite redeems");
-        assert_eq!(name, "web:member:brishti");
+        assert_eq!(name, "web:member:charlie");
         let authed = store
             .authenticate(secret.expose())
             .expect("token authenticates");
@@ -2299,9 +2299,9 @@ mod tests {
             !authed.is_operator(),
             "an invite must never mint an operator"
         );
-        assert_eq!(authed.chat_person(), "brishti");
+        assert_eq!(authed.chat_person(), "charlie");
         let ident = super::identity_for(&authed);
-        assert_eq!(ident.owner, "brishti");
+        assert_eq!(ident.owner, "charlie");
         assert!(
             matches!(
                 ident.output_scope,
@@ -2343,7 +2343,7 @@ mod tests {
         PENDING_INVITES.lock().unwrap().clear();
         PENDING_INVITES.lock().unwrap().push(super::MemberInvite {
             code: "SECRET-INVITE-CODE".into(),
-            person: "brishti".into(),
+            person: "charlie".into(),
             expires_ms: now_ms() + 60_000,
         });
         let mem = mind_memory::MemoryHandle::spawn(":memory:", 8).unwrap();

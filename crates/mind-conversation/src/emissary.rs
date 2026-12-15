@@ -2,6 +2,51 @@
 
 use super::*;
 
+/// Relationship words that mean "the person's partner" (registered by the person, never assumed).
+const PARTNER_RELS: &[&str] = &["wife", "husband", "spouse", "partner", "fiancé", "fiancée", "fiance", "fiancee"];
+/// Relationship words for a child in the household.
+const CHILD_RELS: &[&str] = &["daughter", "son", "child", "kid"];
+
+/// Name of the first registered person whose relationship is one of `rels` (exact match, case-insensitive).
+pub(crate) fn registered_by_rels(rows: &[serde_json::Value], rels: &[&str]) -> Option<String> {
+    rows.iter()
+        .find(|p| {
+            p.get("relationship")
+                .and_then(|x| x.as_str())
+                .map(|r| rels.contains(&r.trim().to_lowercase().as_str()))
+                .unwrap_or(false)
+        })
+        .and_then(|p| p.get("name").and_then(|x| x.as_str()))
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+}
+
+/// Festival prompt. The greeting section exists ONLY when a partner is registered; the model is
+/// given the placeholder "dear" (names are filled locally, never sent to the public lane).
+pub(crate) fn festival_prompt(title: &str, date_str: &str, child_clause: &str, has_partner: bool) -> String {
+    let message = if has_partner {
+        "2) MESSAGE: a 2-sentence warm festival greeting the person could send their partner.\n\
+         Use NO personal names anywhere — write 'dear' for the partner. Label the sections STORY: and MESSAGE:."
+    } else {
+        "Use NO personal names anywhere. Label the section STORY:."
+    };
+    format!(
+        "Write {} about {title} (a festival), observed on {date_str}:\n\
+         1) STORY: a warm 120-word telling of the festival's story{child_clause}. Simple words, wonder, no fear.\n\
+         {message}",
+        if has_partner { "two things" } else { "one thing" }
+    )
+}
+
+/// Birthday-card prompt addressed to the card's recipient by their registered relationship.
+/// `None` when the recipient has no registered relationship: nothing is assumed, so no card is drafted.
+pub(crate) fn birthday_card_prompt(relationship: Option<&str>) -> Option<String> {
+    let rel = relationship.map(|r| r.trim().to_lowercase()).filter(|r| !r.is_empty())?;
+    Some(format!(
+        "Write a warm, personal 4-sentence birthday card message from someone to their {rel}. Heartfelt, no clichés about age. Use 'dear' as the only name placeholder. No preamble."
+    ))
+}
+
 impl super::ConversationEngine {
     /// FestivalOps: compile the festival node's unmet criteria into packets. Returns titles built.
     pub async fn emissary_festival(&self, node: &serde_json::Value) -> Vec<String> {
@@ -158,12 +203,12 @@ impl super::ConversationEngine {
             } else {
                 " for a general audience"
             };
-            let prompt = format!(
-                "Write two things about {title} (a festival), for a family observing it on {date_str}:\n\
-                 1) STORY: a warm 120-word telling of the festival's story{child_clause}. Simple words, wonder, no fear.\n\
-                 2) MESSAGE: a 2-sentence warm festival greeting a husband could send his wife.\n\
-                 Use NO personal names anywhere — write 'little one' and 'dear'. Label the sections STORY: and MESSAGE:."
-            );
+            let has_partner = {
+                let mut rows = self.load_people().await;
+                rows.extend(self.load_people_profiles().await);
+                registered_by_rels(&rows, PARTNER_RELS).is_some()
+            };
+            let prompt = festival_prompt(&title, &date_str, child_clause, has_partner);
             if let Ok(r) = self
                 .inference
                 .chat_scoped(
@@ -173,48 +218,19 @@ impl super::ConversationEngine {
                 )
                 .await
             {
-                // deterministic FILL: swap the placeholders for the real names, locally.
-                let people = self.load_people().await;
-                let profiles = self.load_people_profiles().await;
-                let by_rel = |want: &str| -> Option<String> {
-                    // EXACT relationship first across both stores — "daughter" must resolve to the
-                    // daughter, never to a "friend's daughter" that merely contains the word.
-                    let scan = |rows: &[serde_json::Value], exact: bool| -> Option<String> {
-                        rows.iter()
-                            .find(|p| {
-                                p.get("relationship")
-                                    .and_then(|x| x.as_str())
-                                    .map(|r| {
-                                        let rl = r.trim().to_lowercase();
-                                        if exact {
-                                            rl == want
-                                        } else {
-                                            rl.contains(want)
-                                        }
-                                    })
-                                    .unwrap_or(false)
-                            })
-                            .and_then(|p| p.get("name").and_then(|x| x.as_str()).map(String::from))
-                    };
-                    scan(&people, true)
-                        .or_else(|| scan(&profiles, true))
-                        .or_else(|| scan(&people, false))
+                // deterministic FILL: swap the placeholder for the registered partner's name, locally.
+                let mut rows = self.load_people().await;
+                rows.extend(self.load_people_profiles().await);
+                let filled = match registered_by_rels(&rows, PARTNER_RELS) {
+                    Some(partner) => r.text.trim().replace("dear", &partner).replace("Dear", &partner),
+                    None => r.text.trim().to_string(),
                 };
-                let daughter = by_rel("daughter").unwrap_or_else(|| "little one".into());
-                let wife = by_rel("wife").unwrap_or_else(|| "dear".into());
-                let filled = r
-                    .text
-                    .trim()
-                    .replace("little one", &daughter)
-                    .replace("Little one", &daughter)
-                    .replace("dear", &wife)
-                    .replace("Dear", &wife);
                 self.packet_add(
                     &node_id,
                     Some("story+message"),
                     "draft",
-                    &format!("{title} — {daughter}'s story + family message"),
-                    &format!("{filled}\n\n(Story composed on the public lane with no names; names filled locally — nothing family-identifying left this house.)"),
+                    &format!("{title} — story{}", if has_partner { " + greeting" } else { "" }),
+                    &format!("{filled}\n\n(Composed on the public lane with no names; names filled locally — nothing family-identifying left this house.)"),
                     "festival within 9 days; story+message criterion unmet",
                     evidence,
                     0.8,
@@ -394,20 +410,33 @@ impl super::ConversationEngine {
         }
 
         if unmet("card") {
-            let prompt = "Write a warm, personal 4-sentence birthday card message a husband writes to his wife. Heartfelt, specific to a shared life (home, laughter, growing together), no clichés about age. Use 'dear' as the only name placeholder. No preamble.".to_string();
-            if let Ok(r) = self
-                .inference
-                .chat_scoped(
-                    vec![ChatMessage::user(&prompt)],
-                    cfg.clone(),
-                    mind_inference::PrivacyScope::Public,
-                )
-                .await
-            {
-                let filled = r.text.trim().replace("dear", &who).replace("Dear", &who);
-                let pid = self.packet_add_observed(&node_id, Some("card"), "draft", &format!("{who}'s birthday — card draft"), &format!("{filled}\n\n(Composed on the public lane with no names; name filled locally.)"), "birthday within 14 days; card criterion unmet", vec![format!("date {date_str} from the family layer (told)")], 0.75, false, expiry).await;
-                self.packet_mark_prepared(&pid, filled.len() > 60).await;
-                built.push("card".into());
+            // Addressed by the recipient's REGISTERED relationship; none registered -> no card is assumed.
+            let mut rows = self.load_people().await;
+            rows.extend(self.load_people_profiles().await);
+            let who_l = who.to_lowercase();
+            let rel = rows
+                .iter()
+                .find(|p| {
+                    p.get("name")
+                        .and_then(|x| x.as_str())
+                        .is_some_and(|n| n.trim().to_lowercase() == who_l)
+                })
+                .and_then(|p| p.get("relationship").and_then(|x| x.as_str()).map(String::from));
+            if let Some(prompt) = birthday_card_prompt(rel.as_deref()) {
+                if let Ok(r) = self
+                    .inference
+                    .chat_scoped(
+                        vec![ChatMessage::user(&prompt)],
+                        cfg.clone(),
+                        mind_inference::PrivacyScope::Public,
+                    )
+                    .await
+                {
+                    let filled = r.text.trim().replace("dear", &who).replace("Dear", &who);
+                    let pid = self.packet_add_observed(&node_id, Some("card"), "draft", &format!("{who}'s birthday — card draft"), &format!("{filled}\n\n(Composed on the public lane with no names; name filled locally.)"), "birthday within 14 days; card criterion unmet", vec![format!("date {date_str} from the family layer (told)")], 0.75, false, expiry).await;
+                    self.packet_mark_prepared(&pid, filled.len() > 60).await;
+                    built.push("card".into());
+                }
             }
         }
 
@@ -438,7 +467,7 @@ impl super::ConversationEngine {
                 None => "Household: unknown — keep options adaptable.".to_string(),
             };
             let prompt = format!(
-                "Plan a birthday evening for a spouse. Date: {date_str}. {fc} {collision_note}\n\
+                "Plan a birthday celebration for {who}. Date: {date_str}. {fc} {collision_note}\n\
                  {household_line}\n\
                  Give TWO options — one quiet/at-home, one out-but-low-logistics — each 3 lines (what, prep needed, why it fits the constraints). No preamble."
             );
@@ -802,5 +831,39 @@ impl super::ConversationEngine {
             .flatten()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod household_neutral_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn no_registered_partner_means_no_partner_greeting() {
+        let rows = vec![json!({"name":"Sam","relationship":"friend"})];
+        assert!(registered_by_rels(&rows, PARTNER_RELS).is_none());
+        let p = festival_prompt("Diwali", "Sunday, Nov 8", " for a general audience", false).to_lowercase();
+        for w in ["husband", "wife", "spouse", "partner", "message:", "dear"] {
+            assert!(!p.contains(w), "prompt assumed a partner: {w}");
+        }
+    }
+
+    #[test]
+    fn registered_partner_is_neutral_and_found_by_any_partner_word() {
+        for rel in ["wife", "Husband", "spouse", "partner"] {
+            let rows = vec![json!({"name":"Alex","relationship":rel})];
+            assert_eq!(registered_by_rels(&rows, PARTNER_RELS).as_deref(), Some("Alex"));
+        }
+        let p = festival_prompt("Diwali", "d", "", true).to_lowercase();
+        assert!(p.contains("their partner") && !p.contains("husband") && !p.contains("wife"));
+    }
+
+    #[test]
+    fn card_needs_a_registered_relationship_and_is_neutral() {
+        assert!(birthday_card_prompt(None).is_none());
+        assert!(birthday_card_prompt(Some("  ")).is_none());
+        let p = birthday_card_prompt(Some("Sister")).unwrap();
+        assert!(p.contains("their sister") && !p.contains("husband") && !p.contains("wife"));
     }
 }

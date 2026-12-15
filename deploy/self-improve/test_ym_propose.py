@@ -234,7 +234,7 @@ class Private(Base):
 
     ROWS = [
         {"text": "Alexis keeps a trading journal of his positions", "domain": "finance"},
-        {"text": "RELATIONSHIP WITH PRANAB: he pushes hard on my conclusions", "domain": "people"},
+        {"text": "RELATIONSHIP WITH ALEXIS: he pushes hard on my conclusions", "domain": "people"},
         {"text": "his daughter starts school in August", "domain": "general"},
         {"text": "the scanner card feeds the trading dashboard", "domain": "work"},
         {"text": "the Notes app loses its scroll position when the window is resized on the Mac mini", "domain": "yantrik-os"},

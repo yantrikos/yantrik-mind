@@ -478,7 +478,7 @@ impl super::ConversationEngine {
         {
             out.push((
                 "book:origin".to_string(),
-                format!("📖 For the book's prologue — the archive begins in {first_year}, but the story starts earlier. How did you and Charlie's story begin, and where was home before the photos?"),
+                format!("📖 For the book's prologue — the archive begins in {first_year}, but the story starts earlier. How did your story begin, and where was home before the photos?"),
             ));
         }
         // Thin or unexplained years, oldest first.

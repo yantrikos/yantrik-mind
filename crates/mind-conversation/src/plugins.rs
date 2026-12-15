@@ -596,7 +596,7 @@ impl PluginRegistry {
                  - enhance_photo {}: enhance the last photo the user sent (light/color/sharpen) and send it back — for photo-editing asks\n\
                  - photo_create {request}: CREATIVE studio — collages (a person across occasions/outfits, 'us' across years) and mood/vibe pictures, composed from the library with a unique grounded caption; pass the user's ask verbatim"),
             PluginSpec::new("photo_sharing", "Photo sharing", "Photos", GatedWrite, &["share_with_member"], &[],
-                "- share_with_member {member, note?}: send the LAST photo I delivered to a household member (wife/kids) with a note — their reply gets relayed back"),
+                "- share_with_member {member, note?}: send the LAST photo I delivered to a registered household member with a note — their reply gets relayed back"),
             PluginSpec::new("cloud_photos", "Cloud photo archive", "Photos", Personal, &["onedrive"], &[],
                 "- onedrive {action}: read the family's OLDER photo years from OneDrive (pre-Immich) — status/auth/find <date-range>/onthisday. Read-only"),
             PluginSpec::new("mail_intel", "Mail intelligence", "Mail", Personal, &["inbox_analytics", "mail_rule", "mail_report", "mail_search"], &[],

@@ -97,7 +97,7 @@ impl super::ConversationEngine {
                             if let Some(i) = store.iter().position(|p| {
                                 p.get("relationship")
                                     .and_then(|x| x.as_str())
-                                    .map(|r| r.contains("wife"))
+                                    .map(|r| ["wife", "husband", "spouse", "partner"].iter().any(|w| r.contains(w)))
                                     .unwrap_or(false)
                             }) {
                                 let mut dates = store[i]

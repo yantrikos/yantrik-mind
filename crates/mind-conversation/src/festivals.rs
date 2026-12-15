@@ -1,9 +1,29 @@
-//! Bengali festival calendar + family traditions -- resolve dates, list, local scout, tradition prep. Extracted from lib.rs.
+//! Festival calendar + traditions -- resolve dates, list, local scout, tradition prep. Extracted from lib.rs.
+//! The calendar is OFF by default: the person opts in to a cultural calendar via the
+//! `festival_calendar` profile setting (or `YM_FESTIVAL_CALENDAR`). Nothing is assumed about anyone.
 
 use super::*;
 
+/// The one calendar the registry in `lib.rs` describes.
+const CALENDAR_ID: &str = "bengali-hindu";
+
+const FESTIVALS_OFF: &str = "No festival calendar is switched on. To choose one, set the `festival_calendar` setting (or YM_FESTIVAL_CALENDAR) to `bengali-hindu`; until then I assume nothing about which festivals matter to you.";
+
 impl super::ConversationEngine {
+    /// Is the person's chosen festival calendar switched on? Reads the `festival_calendar`
+    /// profile setting, falling back to `YM_FESTIVAL_CALENDAR`. Absent or unknown means off.
+    pub(crate) async fn festival_calendar_on(&self) -> bool {
+        let chosen = match self.memory.profile_get("festival_calendar").await.ok().flatten() {
+            Some(v) if !v.trim().is_empty() => v,
+            _ => std::env::var("YM_FESTIVAL_CALENDAR").unwrap_or_default(),
+        };
+        chosen.trim().eq_ignore_ascii_case(CALENDAR_ID)
+    }
+
     pub(crate) async fn load_festival_dates(&self) -> Vec<serde_json::Value> {
+        if !self.festival_calendar_on().await {
+            return Vec::new();
+        }
         self.memory
             .profile_get("festival_dates")
             .await
@@ -27,6 +47,9 @@ impl super::ConversationEngine {
     /// Which registry festivals have no resolved date covering [today, today+120d]?
     pub(crate) async fn festivals_unresolved(&self) -> Vec<(&'static str, i32)> {
         use chrono::Datelike;
+        if !self.festival_calendar_on().await {
+            return Vec::new();
+        }
         let today = local_now().date_naive();
         let have: std::collections::HashSet<(String, i32)> = self
             .load_festival_dates()
@@ -65,7 +88,7 @@ impl super::ConversationEngine {
         want
     }
 
-    /// Lunar-structure consistency guard: the Bengali festival cluster has FIXED internal
+    /// Lunar-structure consistency guard: the festival cluster of this calendar has FIXED internal
     /// arithmetic — Kojagori Lakshmi Puja = Vijayadashami + 5, Kali Puja = Dashami + ~19,
     /// Bhai Phonta = Kali Puja + 2. A web-extracted Durga Puja date that disagrees with the
     /// other anchors is wrong; re-derive it from them instead of trusting a bad snippet.
@@ -147,6 +170,9 @@ impl super::ConversationEngine {
 
     /// Detached task: resolve missing festival dates for the horizon via web search + extraction.
     pub async fn festivals_refresh(&self) -> String {
+        if !self.festival_calendar_on().await {
+            return FESTIVALS_OFF.to_string();
+        }
         let fixed = self.festival_consistency_fix().await;
         if fixed > 0 {
             self.notify_queue
@@ -165,30 +191,6 @@ impl super::ConversationEngine {
         if !self.studies.lock().unwrap().insert(guard.clone()) {
             return "Already resolving festival dates — results land here shortly.".to_string();
         }
-        // One-time identity grounding: WHY this calendar exists.
-        if self
-            .memory
-            .profile_get("festival_identity_noted")
-            .await
-            .ok()
-            .flatten()
-            .is_none()
-        {
-            let _ = self
-                .memory
-                .remember_as_belief(BeliefAssertion {
-                    statement: "Pranab is Hindu and Bengali, from West Bengal — the family's year follows the Bengali Hindu festival calendar (Durga Puja above all, Kali Puja, Saraswati Puja, Poila Boishakh, Bhai Phonta...)".to_string(),
-                    polarity: 1.0,
-                    weight: 0.95,
-                    source_event: Some("festival-calendar".into()),
-                    provenance: "told".into(),
-                })
-                .await;
-            let _ = self
-                .memory
-                .profile_set("festival_identity_noted", "1")
-                .await;
-        }
         let mem = self.memory.clone();
         let nq = self.notify_queue.clone();
         let studies = self.studies.clone();
@@ -206,7 +208,7 @@ impl super::ConversationEngine {
                 .unwrap_or_default();
             for (name, year) in want {
                 let hits = match searcher
-                    .search(&format!("{name} {year} date hindu bengali calendar"), 5)
+                    .search(&format!("{name} {year} date"), 5)
                     .await
                 {
                     Ok(h) if !h.is_empty() => h,
@@ -214,7 +216,7 @@ impl super::ConversationEngine {
                 };
                 let listing = mind_tools::render_search(&hits);
                 let prompt = format!(
-                    "From these search results, find the {year} Gregorian START date of {name} (the Hindu/Bengali festival).\n\n{listing}\n\nOutput ONLY JSON: {{\"date\":\"YYYY-MM-DD\",\"confidence\":0.0-1.0}}. If the results don't clearly show the {year} date, use confidence 0."
+                    "From these search results, find the {year} Gregorian START date of {name} (the festival).\n\n{listing}\n\nOutput ONLY JSON: {{\"date\":\"YYYY-MM-DD\",\"confidence\":0.0-1.0}}. If the results don't clearly show the {year} date, use confidence 0."
                 );
                 let cfg = GenerationConfig {
                     max_tokens: 80,
@@ -266,8 +268,11 @@ impl super::ConversationEngine {
         format!("📅 Resolving {n_want} festival date(s) from the calendar sources — I'll post here when done.")
     }
 
-    /// The family's festival year — resolved dates + what each festival is.
+    /// The person's festival year — resolved dates + what each festival is.
     pub async fn festivals_list(&self) -> String {
+        if !self.festival_calendar_on().await {
+            return FESTIVALS_OFF.to_string();
+        }
         let today = local_now().date_naive();
         let entries = self.load_festival_dates().await;
         let mut lines: Vec<(i64, String)> = Vec::new();
@@ -307,7 +312,7 @@ impl super::ConversationEngine {
             "🪔 No festival dates resolved yet.".to_string()
         } else {
             format!(
-                "🪔 The festival year (Bengali Hindu calendar):\n{}",
+                "🪔 Your festival year:\n{}",
                 lines
                     .into_iter()
                     .map(|(_, l)| l)
@@ -374,7 +379,7 @@ impl super::ConversationEngine {
         let city = self.home_city_now().await?;
         let hits = searcher
             .search(
-                &format!("{name} {year} {city} bengali association celebration event"),
+                &format!("{name} {year} {city} community celebration event"),
                 4,
             )
             .await
@@ -416,10 +421,10 @@ impl super::ConversationEngine {
             .unwrap_or_default()
     }
 
-    /// Add a tradition: `tradition <festival>: <what the family does>`.
+    /// Add a tradition: `tradition <festival>: <what you do>`.
     pub async fn tradition_add(&self, arg: &str) -> String {
         let Some((fest_raw, text)) = arg.split_once(':') else {
-            return "Usage: tradition <festival>: <what the family does>  (e.g. tradition Mahalaya: dress-up photoshoot)".to_string();
+            return "Usage: tradition <festival>: <what you do>  (e.g. tradition Mahalaya: morning walk)".to_string();
         };
         let fest_raw = fest_raw.trim().to_lowercase();
         let text = text.trim().to_string();
@@ -481,7 +486,7 @@ impl super::ConversationEngine {
     pub async fn traditions_list(&self) -> String {
         let all = self.load_traditions().await;
         if all.is_empty() {
-            return "No family traditions taught yet — `tradition <festival>: <what you do>` and I'll plan around them.".to_string();
+            return "No traditions taught yet — `tradition <festival>: <what you do>` and I'll plan around them.".to_string();
         }
         let lines: Vec<String> = all
             .iter()

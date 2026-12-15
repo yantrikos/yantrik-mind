@@ -838,7 +838,7 @@ fn ctl_handle(
 
     // SAY THE SHORT VERSION, SEND THE LONG ONE.
     //
-    // A tool-backed answer is long by nature — the Walmart pull came back as a balance sheet, a list
+    // A tool-backed answer is long by nature — the Contoso pull came back as a balance sheet, a list
     // of what was missing, and a caveat about the scrape. That is right on a screen and ninety-five
     // seconds of talking. A person says the headline and hands over the document; nobody reads a
     // filing aloud.

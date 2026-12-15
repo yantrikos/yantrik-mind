@@ -55,16 +55,20 @@ impl super::ConversationEngine {
     /// hot path); news synthesis + patterns can enrich it later without changing the contract.
     pub async fn morning_briefing(&self) -> String {
         let now = local_now();
-        let mut out = format!("☀️ Good morning, Pranab — {}.", now.format("%A, %B %-d"));
+        // The greeting uses the person's own name (settings or memory); with none, no name.
+        let mut out = match self.person_name().await {
+            Some(n) => format!("☀️ Good morning, {n} — {}.", now.format("%A, %B %-d")),
+            None => format!("☀️ Good morning — {}.", now.format("%A, %B %-d")),
+        };
 
         // 0) Weather for your day — current conditions + today's range (keyless open-meteo). Place is
-        //    configurable (YM_WEATHER_PLACE), defaults to home. A network call, but once/day and it
+        //    configurable (YM_WEATHER_PLACE / the `home_place` setting); with none set it is skipped. A network call, but once/day and it
         //    degrades to nothing on error/timeout, so it never blocks or breaks the briefing.
         if let Some(w) = &self.weather {
-            let place =
-                std::env::var("YM_WEATHER_PLACE").unwrap_or_else(|_| "Bentonville".to_string());
-            if let Ok(rep) = w.report(&place).await {
-                out.push_str(&format!("\n\n{}", rep.trim()));
+            if let Some(place) = self.home_place().await {
+                if let Ok(rep) = w.report(&place).await {
+                    out.push_str(&format!("\n\n{}", rep.trim()));
+                }
             }
         }
 
@@ -148,7 +152,7 @@ impl super::ConversationEngine {
             }
         }
         // Festivals and trips from the forward store — the twin knows what people-dates don't
-        // (Rath Yatra was invisible to the briefing until this line).
+        // (a calendar festival was invisible to the briefing until this line).
         for n in self.future_scan(21).await {
             let kind = n.get("kind").and_then(|x| x.as_str()).unwrap_or("");
             if !matches!(kind, "festival" | "trip") {

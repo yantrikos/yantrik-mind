@@ -56,8 +56,9 @@ impl super::ConversationEngine {
 
         // ---- supplies: PUBLIC lane, generic by construction ----
         if unmet("supplies") {
+            let who = "A family";
             let prompt = format!(
-                "A Bengali-Hindu family will attend a local {title} celebration on {date_str}. \
+                "{who} will attend a local {title} celebration on {date_str}. \
                  Write a practical READINESS CHECKLIST (8-12 short lines, grouped: bring / prepare at home / on the day). \
                  Concrete items only (prasad/offerings, water, cash for donation, comfortable footwear, phone charged for photos, etc). No preamble."
             );
@@ -93,11 +94,10 @@ impl super::ConversationEngine {
         if unmet("logistics+weather") {
             let mut fc_line = String::from("(forecast unavailable)");
             if let Some(w) = &self.weather {
-                let city = self
-                    .home_city_now()
-                    .await
-                    .unwrap_or_else(|| "Bentonville".to_string());
-                if let Ok(days) = w.daily_outlook(&city, 16).await {
+                let city = self.home_place().await.unwrap_or_default();
+                if city.is_empty() {
+                    // Home place unknown: no forecast rather than a guessed town.
+                } else if let Ok(days) = w.daily_outlook(&city, 16).await {
                     let fdate = chrono::DateTime::from_timestamp_millis(when)
                         .map(|t| {
                             t.with_timezone(today.offset())
@@ -153,9 +153,14 @@ impl super::ConversationEngine {
 
         // ---- story + family message: SCAFFOLD/FILL (public prompt, local names) ----
         if unmet("story+message") {
+            let child_clause = if self.household_note().await.is_some() {
+                " that a child in the family can follow"
+            } else {
+                " for a general audience"
+            };
             let prompt = format!(
-                "Write two things about {title} (a Hindu festival), for a family observing it on {date_str}:\n\
-                 1) STORY: a warm, age-appropriate 120-word telling of the festival's story for a 7-year-old child. Simple words, wonder, no fear.\n\
+                "Write two things about {title} (a festival), for a family observing it on {date_str}:\n\
+                 1) STORY: a warm 120-word telling of the festival's story{child_clause}. Simple words, wonder, no fear.\n\
                  2) MESSAGE: a 2-sentence warm festival greeting a husband could send his wife.\n\
                  Use NO personal names anywhere — write 'little one' and 'dear'. Label the sections STORY: and MESSAGE:."
             );
@@ -409,11 +414,10 @@ impl super::ConversationEngine {
         if unmet("plan") {
             let mut fc = String::new();
             if let Some(w) = &self.weather {
-                let city = self
-                    .home_city_now()
-                    .await
-                    .unwrap_or_else(|| "Bentonville".to_string());
-                if let Ok(days) = w.daily_outlook(&city, 16).await {
+                let city = self.home_place().await.unwrap_or_default();
+                if city.is_empty() {
+                    // Home place unknown: no forecast rather than a guessed town.
+                } else if let Ok(days) = w.daily_outlook(&city, 16).await {
                     let fdate = chrono::DateTime::from_timestamp_millis(when)
                         .map(|t| {
                             t.with_timezone(today.offset())
@@ -429,9 +433,13 @@ impl super::ConversationEngine {
                     }
                 }
             }
+            let household_line = match self.household_note().await {
+                Some(h) => format!("Household: {h}."),
+                None => "Household: unknown — keep options adaptable.".to_string(),
+            };
             let prompt = format!(
                 "Plan a birthday evening for a spouse. Date: {date_str}. {fc} {collision_note}\n\
-                 Household: two adults, one 7-year-old daughter who will want to be part of it.\n\
+                 {household_line}\n\
                  Give TWO options — one quiet/at-home, one out-but-low-logistics — each 3 lines (what, prep needed, why it fits the constraints). No preamble."
             );
             if let Ok(r) = self
@@ -553,8 +561,12 @@ impl super::ConversationEngine {
         };
 
         if unmet("packing") {
+            let household_line = match self.household_note().await {
+                Some(h) => format!("Travelling party: {h}."),
+                None => "Travelling party: unknown — group the list generically.".to_string(),
+            };
             let prompt = format!(
-                "Packing list for a {nights}-night family trip to {dest} starting {date_str}. Family: two adults, one 7-year-old daughter.\n\
+                "Packing list for a {nights}-night trip to {dest} starting {date_str}. {household_line}\n\
                  Forecast:\n{fc_block}\n\nGroup: adults / child / shared (chargers, meds, documents, snacks-for-the-drive). Weather-appropriate. 14-20 lines total, no preamble."
             );
             if let Ok(r) = self
@@ -611,9 +623,13 @@ impl super::ConversationEngine {
         }
 
         if unmet("weather+fallback") {
+            let party_clause = match self.household_note().await {
+                Some(h) => format!(" suitable for this party ({h})"),
+                None => String::new(),
+            };
             let prompt = format!(
-                "A family trip to {dest}, {nights} nights from {date_str}. Forecast:\n{fc_block}\n\n\
-                 Write: (1) what the weather means for the trip in one line per day; (2) TWO indoor fallback activities in {dest} suitable for a 7-year-old, if rain hits. 8-10 lines, no preamble."
+                "A trip to {dest}, {nights} nights from {date_str}. Forecast:\n{fc_block}\n\n\
+                 Write: (1) what the weather means for the trip in one line per day; (2) TWO indoor fallback activities in {dest}{party_clause}, if rain hits. 8-10 lines, no preamble."
             );
             if let Ok(r) = self
                 .inference
@@ -642,14 +658,22 @@ impl super::ConversationEngine {
         }
 
         if unmet("route+timing") {
+            let origin = self
+                .home_place()
+                .await
+                .unwrap_or_else(|| "the traveller's home (place not set)".to_string());
+            let party_clause = match self.household_note().await {
+                Some(h) => format!(" with {h}"),
+                None => String::new(),
+            };
             let facts = if evidence.is_empty() {
                 String::new()
             } else {
                 format!("Known constraints:\n{}\n", evidence.join("\n"))
             };
             let prompt = format!(
-                "Drive plan: Centerton/Bentonville AR to {dest}, family car trip with a 7-year-old, arriving {date_str}.\n{facts}\
-                 Write: departure window recommendation, drive time estimate, ONE good rest stop pattern for a child, and arrival-day sequencing around any known appointment. 6-8 lines, no preamble."
+                "Drive plan: {origin} to {dest}, car trip{party_clause}, arriving {date_str}.\n{facts}\
+                 Write: departure window recommendation, drive time estimate, ONE good rest stop pattern, and arrival-day sequencing around any known appointment. 6-8 lines, no preamble."
             );
             if let Ok(r) = self
                 .inference
@@ -729,5 +753,54 @@ impl super::ConversationEngine {
         out.push_str(&format!("{}\n", Self::immune_board_line()));
         out.push_str("\nDetail: `packets` · `future` · `regrets` · `providers` · `nightshift` · `immune` · `judgment`");
         out
+    }
+}
+
+
+impl super::ConversationEngine {
+    /// The person's home place: their `home_place` setting, `YM_WEATHER_PLACE`, or the modal
+    /// city of their own photo archive. `None` when none of those exist -- never a guessed town.
+    pub(crate) async fn home_place(&self) -> Option<String> {
+        if let Some(v) = self.memory.profile_get("home_place").await.ok().flatten() {
+            if !v.trim().is_empty() {
+                return Some(v.trim().to_string());
+            }
+        }
+        if let Ok(v) = std::env::var("YM_WEATHER_PLACE") {
+            if !v.trim().is_empty() {
+                return Some(v.trim().to_string());
+            }
+        }
+        self.home_city_now().await
+    }
+
+    /// The person's own name: the `name` setting, else `YM_USER_NAME`. `None` when unknown.
+    pub(crate) async fn person_name(&self) -> Option<String> {
+        let from_profile = self
+            .memory
+            .profile_get("name")
+            .await
+            .ok()
+            .flatten()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        from_profile.or_else(|| {
+            std::env::var("YM_USER_NAME")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        })
+    }
+
+    /// A one-line description of who travels / celebrates with the person, supplied by them
+    /// (the `household` setting, e.g. "two adults and a child"). `None` when not set.
+    pub(crate) async fn household_note(&self) -> Option<String> {
+        self.memory
+            .profile_get("household")
+            .await
+            .ok()
+            .flatten()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
     }
 }

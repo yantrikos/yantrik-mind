@@ -183,7 +183,7 @@ Ranked by leverage against the verified gaps.
 3. **The Primer rung** *(new; from [arxiv 2502.00341])* — a teaching loop with
    an adjustable difficulty dial and a per-person learner knowledge-graph, the
    thinnest archetype today and a wide-open family use case (kids' curiosities,
-   Pranab's own study threads).
+   the owner's own study threads).
 4. **Emotional-depth deepening** — the market's #1 unmet need [arxiv
    2503.03067]. Build on the Samantha ledger toward confidence-weighted,
    provenance-tagged emotional continuity — the exact thing flat-RAG products

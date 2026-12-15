@@ -631,9 +631,9 @@ mod live_fixtures {
              Outcome::Empty),
             // A long recall result full of belief text — must never be judged by words inside it.
             ("recall",
-             "- Pranab is married to Brishti. (belief 0.92) - Brishti's birthday is on July 23rd (belief 0.92) \
-              - Pranab prefers to do his deep work late at night — he is NOT a morning person. (Corrects earlier \
-              conflicting beliefs.) - Pranab's wife is interested in fashion, handbags, watches, and has acne problems",
+             "- Alexis is married to Charlie. (belief 0.92) - Charlie's birthday is on June 23rd (belief 0.92) \
+              - Alexis prefers to do his deep work late at night — he is NOT a morning person. (Corrects earlier \
+              conflicting beliefs.) - Alexis's wife is interested in fashion, handbags and watches",
              Outcome::Ok),
         ];
         for (tool, obs, want) in cases {

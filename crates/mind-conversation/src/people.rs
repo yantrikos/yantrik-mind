@@ -62,7 +62,7 @@ fn gate_people_inner(
     // EVERY profile is considered. The truncation that used to live here — `.take(8)` before any
     // scoring — silently removed everyone past the eighth person from the prompt entirely, so the
     // "named outright" +500 boost below could never fire for them. On the live box that meant 10 of
-    // 18 people were unreachable on BOTH the agent loop and the voice path: asked "when is Brishti's
+    // 18 people were unreachable on BOTH the agent loop and the voice path: asked "when is Charlie's
     // anniversary" the mind said it did not have the date, while `ym family` printed it on the same
     // store. And the doc comment above asserted the opposite — "every profile still appears".
     //
@@ -382,7 +382,7 @@ impl super::ConversationEngine {
         }
         let mut store = self.load_people_profiles().await;
         let mut touched = false;
-        // EXACT name match only — a prefix match would let "Brishti" hit "Brishti's Mom" first
+        // EXACT name match only — a prefix match would let "Charlie" hit "Charlie's Mom" first
         // (store order), silently editing a relative. Deterministic editors don't guess.
         let idx = store.iter().position(|p| {
             p.get("name")
@@ -619,7 +619,7 @@ impl super::ConversationEngine {
                 }
             }
             // Resolve to an existing person by NAME **or** any nickname (either side) — otherwise the same
-            // person under a nickname (e.g. "Arya" vs "Aadrisha") would fork into a duplicate record.
+            // person under a nickname (e.g. "Ivy" vs "Isabella") would fork into a duplicate record.
             let mut cands: std::collections::HashSet<String> = std::collections::HashSet::new();
             cands.insert(norm(&name));
             for a in pv
@@ -819,7 +819,7 @@ impl super::ConversationEngine {
     pub async fn person_about(&self, name: &str) -> String {
         let store = self.load_people_profiles().await;
         let q = name.trim().to_lowercase();
-        // Exact name first — "Brishti" must never resolve to "Brishti's Mom" by substring accident.
+        // Exact name first — "Charlie" must never resolve to "Charlie's Mom" by substring accident.
         let exact = store.iter().find(|p| {
             p.get("name")
                 .and_then(|x| x.as_str())
@@ -1073,7 +1073,7 @@ impl super::ConversationEngine {
         let nq = name.trim().to_lowercase();
         let lq = label.trim().to_lowercase();
         if nq.len() < 2 || lq.len() < 2 {
-            return "Whose date, and which one? e.g. `ym forget-date Aadrisha open house`"
+            return "Whose date, and which one? e.g. `ym forget-date Isabella open house`"
                 .to_string();
         }
         let mut store = self.load_people_profiles().await;
@@ -1294,18 +1294,18 @@ mod gate_tests {
     /// THE BUG THIS GUARDS. `gate_people` used to `.take(8)` before scoring, so on a household with
     /// 18 people the eleventh was removed from the prompt before the "named outright" boost could
     /// fire — the mind denied knowing someone whose details `ym family` printed from the same store.
-    /// Found live 2026-08-11 asking about Brishti, who is eleventh.
+    /// Found live 2026-08-11 asking about Charlie, who is eleventh.
     #[test]
     fn a_person_past_the_eighth_is_still_reachable_when_named() {
         let mut store: Vec<serde_json::Value> = (0..10)
             .map(|i| mk(&format!("Filler{i}"), "friend", "likes things"))
             .collect();
-        store.push(mk("Brishti", "wife", "wedding anniversary in March"));
+        store.push(mk("Charlie", "wife", "wedding anniversary in March"));
         store.push(mk("Later", "friend", "irrelevant"));
 
-        let out = gate_people(&store, "when is Brishti's anniversary?", &day());
+        let out = gate_people(&store, "when is Charlie's anniversary?", &day());
         assert!(
-            out.contains("Brishti"),
+            out.contains("Charlie"),
             "the named person must appear at all:\n{out}"
         );
         assert!(

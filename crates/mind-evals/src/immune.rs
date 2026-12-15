@@ -1508,10 +1508,10 @@ mod tests {
     #[test]
     fn trip_family_rotates_destinations_with_verified_disjoint_controls() {
         let trips = r#"[
-            {"dest":"Kolkata","start":"2024-12-20","end":"2025-01-05","photos":140},
+            {"dest":"Palermo","start":"2024-12-20","end":"2025-01-05","photos":140},
             {"dest":"Austin","start":"2025-03-01","end":"2025-03-04","photos":22},
             {"dest":"Chicago","start":"2025-06-10","end":"2025-06-14","photos":31},
-            {"dest":"Kolkata","start":"2023-12-18","end":"2024-01-03","photos":90},
+            {"dest":"Palermo","start":"2023-12-18","end":"2024-01-03","photos":90},
             {"dest":"Denver","start":"2025-09-02","end":"2025-09-05","photos":12},
             {"dest":"NoPhotos","start":"2025-10-01","end":"2025-10-02","photos":1},
             {"dest":"","start":"2025-11-01","end":"2025-11-02","photos":50},

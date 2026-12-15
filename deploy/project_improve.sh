@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# yantrik-mind PROJECT-IMPROVE — the research wing ships PRs on Pranab's portfolio projects.
+# yantrik-mind PROJECT-IMPROVE — the research wing ships PRs on the owner's portfolio projects.
 #
 # The generalization of self_improve.sh from "the mind improves its own code" to "the mind
 # improves the code it RESEARCHES": WorkOps studies a project, a proposal names one concrete
 # buildable change grounded in that research, this script clones the project, lets the builder
 # fleet implement it with per-language verification, and opens a DRAFT PR.
 #
-# HARD RULES (differences from self_improve.sh — portfolio repos are Pranab's public products):
-#   1. DRAFT PR ALWAYS. There is NO auto-merge path here, green or not. Only Pranab merges.
+# HARD RULES (differences from self_improve.sh — portfolio repos are the owner's public products):
+#   1. DRAFT PR ALWAYS. There is NO auto-merge path here, green or not. Only the owner merges.
 #   2. Allowlist only: the repo must appear in /var/lib/yantrik-mind/project-allowlist.txt
 #      (one "name git_url" per line, human-curated — being in the WorkOps registry is not enough).
 #   3. Never touch .github/, CI, packaging auth, or secrets paths.
@@ -31,7 +31,7 @@ DAYSTAMP="$STATE/.project_pr_day"
 REPOSTAMP="$STATE/.project_pr_repo_$NAME"
 
 [ -f "$KILL" ] && { echo "kill-switch present — project-improve disabled"; exit 0; }
-[ -f "$ALLOW" ] || { echo "no allowlist at $ALLOW — Pranab must create it (one 'name git_url' per line)"; exit 1; }
+[ -f "$ALLOW" ] || { echo "no allowlist at $ALLOW — the owner must create it (one 'name git_url' per line)"; exit 1; }
 URL="$(awk -v n="$NAME" '$1==n{print $2}' "$ALLOW" | head -1)"
 [ -n "$URL" ] || { echo "repo '$NAME' not in allowlist — refusing"; exit 1; }
 # Owner-declared verifier (sol rule 3): everything after the URL on the allowlist line.

@@ -1486,7 +1486,7 @@ mod tests {
         let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
         let _ = mem
             .remember_as_belief(mind_types::BeliefAssertion {
-                statement: "Pranab's private email is secret.owner@example.com".into(),
+                statement: "Alexis's private email is secret.owner@example.com".into(),
                 polarity: 1.0,
                 weight: 1.5,
                 source_event: None,
@@ -1629,7 +1629,7 @@ mod tests {
     /// recalled as approaches and the loop would follow a paragraph as if it were a plan.
     #[test]
     fn prose_without_steps_is_not_a_procedure() {
-        let (_, steps) = split_routine("Pranab prefers concise answers and dislikes bullet lists.");
+        let (_, steps) = split_routine("Alexis prefers concise answers and dislikes bullet lists.");
         assert!(steps.is_empty(), "a sentence is not an approach");
     }
 

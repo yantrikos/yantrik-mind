@@ -167,7 +167,7 @@ mod tests {
     fn envelope() -> serde_json::Value {
         // Shaped exactly like the live response verified against RELIANCE.NS.
         serde_json::json!({"chart":{"result":[{
-            "meta":{"symbol":"RELIANCE.NS","currency":"INR","exchangeTimezoneName":"Asia/Kolkata"},
+            "meta":{"symbol":"RELIANCE.NS","currency":"INR","exchangeTimezoneName":"Asia/Tokyo"},
             "timestamp":[1787000000,1787000060,1787000120],
             "indicators":{"quote":[{
                 "open":[1310.0,1311.0,null],
@@ -186,7 +186,7 @@ mod tests {
         let s = parse_chart(&envelope()).unwrap();
         assert_eq!(s.symbol, "RELIANCE.NS");
         assert_eq!(s.currency, "INR");
-        assert_eq!(s.exchange_tz, "Asia/Kolkata");
+        assert_eq!(s.exchange_tz, "Asia/Tokyo");
     }
 
     #[test]

@@ -150,7 +150,7 @@ default; nothing is required for existing deployments to keep behaving exactly a
    **current 300 s** as its default — a pure refactor of a constant into a knob — and the number
    changed only when repeats on the real workload justify it.
 
-## The architecture Pranab described already exists — and it shrinks this proposal
+## The architecture the owner described already exists — and it shrinks this proposal
 
 Pranab: *"llm should be the interface and then it should inherit and implemented by each different
 provider level. Same for models: base model and actual model."* Inspected rather than assumed:

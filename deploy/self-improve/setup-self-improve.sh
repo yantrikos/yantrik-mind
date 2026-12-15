@@ -5,10 +5,10 @@
 #     sudo sh setup-self-improve.sh
 #
 # What it changes, and nothing else:
-#   /srv/yantrik/self-improve             2750 pranab:yantrik-minds  the scout writes findings.jsonl here;
+#   /srv/yantrik/self-improve             2750 <person>:yantrik-minds  the scout writes findings.jsonl here;
 #                                                                     the mind account can read, not write
-#   /srv/yantrik/self-improve/proposals   2770 pranab:yantrik-minds  the mind writes proposals here (0644);
-#                                                                     pranab reads them; nobody else can enter
+#   /srv/yantrik/self-improve/proposals   2770 <person>:yantrik-minds  the mind writes proposals here (0644);
+#                                                                     the person reads them; nobody else can enter
 #   /var/lib/yantrik-mind/self-improve    0700 yantrik-mind           the driver's own state (what it has seen)
 #   /usr/local/lib/yantrik-mind-propose/ym-propose.py                 the driver
 #   /etc/systemd/system/yantrik-mind-propose.{service,timer}          every 2 h, 07:15-21:15, as yantrik-mind
@@ -16,7 +16,8 @@
 set -eu
 [ "$(id -u)" = 0 ] || { echo "run it with sudo"; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
-person=${SUDO_USER:-pranab}
+person=${SUDO_USER:-}
+[ -n "$person" ] || { echo "run it with sudo from the person's own account"; exit 1; }
 for f in ym-propose.py yantrik-mind-propose.service yantrik-mind-propose.timer; do
   [ -f "$here/$f" ] || { echo "missing $here/$f"; exit 1; }
 done

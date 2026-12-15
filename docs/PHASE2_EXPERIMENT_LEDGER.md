@@ -949,7 +949,7 @@ defects on 2026-08-25 and would otherwise survive only as commit messages.*
 | KILL criteria | (1) A document losing the job-board row, the receipt, or the scratch trace — E.SK1/E.SK2's guarantees are not renegotiable. (2) The two executors diverging in what they record. (3) A box without a researcher losing the ability to run documents at all. |
 | THE RESIDUAL THIS DOES NOT FIX, named because it is the more serious one | `record_skill_outcome(name, out.ok)` records that the EXECUTOR completed, not that the TASK was accomplished. So both refusals above were banked as successes: `test-market` now reads **1 run / 1 success**, `headroom-check` **6 / 2** — its deliverable an explicit refusal to pretend. For `csv-sum`, `ok` means exit 0, a real proxy. For a document, `ok` means the model emitted text. The skill ledger now mixes two meanings of the word under one column, and selection reads that column. This is a milder strain of the disease E.SK2 fixed — nothing is fabricated, the executor really did run — but the number overstates, and I am recording it rather than letting a green count stand for it. Separating them needs a judge on the deliverable, which is a slice of its own and NOT claimed here. |
 | LIVE result | `4f83c39` deployed. The SAME sentence, `run skill test-market: check WMT`, job `c88e16`: receipt instant, deliverable in 2m18s — a full ticker report in the format the 6,149-byte document specifies. `**$105.38** | -$1.11 (-1.04%)`, day range, 52W range, market cap $838.62B, P/E 38.19, forward P/E 35.24, dividend $0.99 (0.94%), analyst consensus Buy (43 analysts), avg target $128.43, and four news items with attribution and a "why it matters" line each. Fields it could not source read `N/A` rather than being invented. |
-| The flight trace, from scratch | `trace: skill:test-market:c88e16` → `task: check WMT` → `following banked instructions (research)` → seven sources (Google Finance, Yahoo, Investing.com, MSN Money, StockAnalysis, Benzinga, Walmart IR) → the deliverable. Everything E.SK1 and E.SK2 guaranteed survived the executor swap: the board row, the instant receipt, the trace, and now the sources the research path always wrote. |
+| The flight trace, from scratch | `trace: skill:test-market:c88e16` → `task: check WMT` → `following banked instructions (research)` → seven sources (Google Finance, Yahoo, Investing.com, MSN Money, StockAnalysis, Benzinga, Contoso IR) → the deliverable. Everything E.SK1 and E.SK2 guaranteed survived the executor swap: the board row, the instant receipt, the trace, and now the sources the research path always wrote. |
 | KILL criteria — held | (1) Row, receipt and trace all present, verified in `jobs json`. (2) Both executors record through the same `(ok, msg)` pair and the same two calls. (3) A box with no researcher keeps the recipe; with neither, it is refused before a row — tested, since a bare test engine has neither. |
 | The residual, now with a number | `test-market` reads **2 runs / 2 successes**. The first of those two deliverables was *"I cannot perform this task."* The counter cannot tell them apart, because `ok` means the executor completed. Stated in advance, and left standing as measured rather than quietly rounded. |
 | Caught in my own patch, before it shipped | The fallback branch had the composed prompt in hand and handed it back to `instruction_steps`, which wrapped a SECOND "Follow these standing instructions" preamble around the first. Invisible in a diff and it changes what the model reads. `instruction_steps_from_prompt` passes a ready prompt through untouched, and a test asserts the doubling it exists to prevent — including that re-wrapping really does double, so the guard cannot quietly stop meaning anything. |
@@ -1546,7 +1546,7 @@ defects on 2026-08-25 and would otherwise survive only as commit messages.*
 | THE SYNONYM ROUTE CANNOT BE BUILT HONESTLY, so it was not | Codex's first acceptance case was "what is a good synonym for careful?" taking the direct route. There is NO lexical source in this codebase — no thesaurus, no dictionary tool, no word table. Under their own capability contract the only options were a fake lookup or an honest "I don't know", and a bypass that answers a lookup from the model's head is exactly what they ruled out. So that turn keeps taking the agentic path, and the test asserts it. |
 | What was built instead, and it is the better find | `spoken_arithmetic` — an exact-grammar parser with a real capability — has been on the VOICE path since 2026-08-11, added after the mind answered "what is 17 times 23?" with "one hundred and one" out loud. `handle_turn_as`, which carries every TEXT turn, never got it. One more correct fix landed on one path of two: the same shape as the three grounding assemblies, the two tool doors and the two uncertainty renderers. |
 | Why it satisfies the contract without any new judgement | The grammar was already written and is strict: an exact ask-prefix, ≤60 chars, an operator required, and nothing but digits and operators after that. The capability is arithmetic in code, which cannot be wrong. Everything else returns `None` and falls through. Nothing fuzzy was added — an existing typed parser was applied to a second path. |
-| Codex's acceptance tests, asserted | A sum routes direct and actually COMPUTES (391, the number the voice path once got wrong). Context-dependent lookalikes do NOT bypass: "what synonym did I use for careful in my essay?", "what is my budget times two", "what is 17 times 23 in the invoice Brishti sent". Route telemetry distinguishes `route=direct_known_command kind=arithmetic steps=0` from `route=agentic`, so bypass hit-rate and wrong-route incidents are measurable later. |
+| Codex's acceptance tests, asserted | A sum routes direct and actually COMPUTES (391, the number the voice path once got wrong). Context-dependent lookalikes do NOT bypass: "what synonym did I use for careful in my essay?", "what is my budget times two", "what is 17 times 23 in the invoice Charlie sent". Route telemetry distinguishes `route=direct_known_command kind=arithmetic steps=0` from `route=agentic`, so bypass hit-rate and wrong-route incidents are measurable later. |
 | What it buys | A sum costs ZERO model calls instead of the two-to-three ~11s dispatch steps the loop spends on it, and writes no beliefs on the way. Against an 11.3s median that is the difference between instant and half a minute. |
 | Actual metric | Workspace **1146/0** (+1) with `--locked`. |
 
@@ -8399,7 +8399,7 @@ Measured on PRODUCTION, read-only. The chain, end to end:
 1. **The pings are the WorkOps field scan**, twice daily at ~13:00 and ~21:00, walking the project portfolio round-robin: YantrikDB → ContextCache → SDF Protocol → anandotsav → agentweb → ToolFormerMicro. In four days it delivered on **6 of 6 passes**. Its sibling, the work radar, uses the same structure and stayed **silent on 6 of 10** ("pass complete — silent (no belief change)"), so the difference is not the loop, it is what the run function returns.
 2. **The field scan does have a silence gate** (`code.rs:2528`): stay quiet when the report contains "nothing changed in what I believe" and GitHub shows nothing. The phrase is emitted deterministically by `research_revise` when its change list is empty (`research.rs:534`), so the gate is sound — it simply never fires, because the change list is never empty.
 3. **Why it is never empty.** The DMN reconcile phase, for every contradiction it judges, writes a NEW belief each pass: `format!("On the tension '{}' vs '{}': {}", …)` at weight 0.3, commented "low-certainty note for observability" (`proactive.rs:709-721`). The verdict text is model-written, so each pass produces a new distinct string rather than updating one note.
-4. **The scale.** Of 15,692 propositions carrying an evidence version, **903 mention ContextCache and 582 of those begin "On the tension 'Pranab Sarkar is the creator…'"** — one unresolved contradiction, re-judged and re-stored 582 times. 242 distinct openings cover all 903. Nothing has ever been retired: `mind_belief_tombstone` holds **0 rows**.
+4. **The scale.** Of 15,692 propositions carrying an evidence version, **903 mention ContextCache and 582 of those begin "On the tension 'the owner is the creator…'"** — one unresolved contradiction, re-judged and re-stored 582 times. 242 distinct openings cover all 903. Nothing has ever been retired: `mind_belief_tombstone` holds **0 rows**.
 5. **This was predicted in August and written down.** The ContextCache research mis-attribution (2026-08-03) closed with: "a contradiction about the patent/authorship claim remains UNRESOLVED in the store and will keep being re-judged by the DMN reconcile phase." It has been, 582 times.
 
 **So the answer to the question as asked:** it *is* remembering — that is the problem. It stores every re-judgement as a new belief instead of recognising it as the same one, and an observability note at weight 0.3 then counts as "something changed in what I believe", which is the exact condition the ping is gated on. Dedup is by exact string; nothing dedups by meaning, and nothing ever closes a tension.
@@ -8483,7 +8483,7 @@ Eight rungs, ordered by how many organs must chain for the task to finish. Each 
 
 | # | Give it | Passes when | Chains |
 |---|---|---|---|
-| 1 | A question needing a live tool ("weather in Bentonville tomorrow") | the answer carries real current data **and** the journal shows the tool observed | turn → tool → reply |
+| 1 | A question needing a live tool ("weather in Springfield tomorrow") | the answer carries real current data **and** the journal shows the tool observed | turn → tool → reply |
 | 2 | A fact only you know, then a related question a day later | it uses the fact without being reminded | memory write → recall → turn |
 | 3 | `delegate demo: a lead-capture site on port 8123, form + JSON store` | the URL serves, the form posts, the record lands, **and** the journal shows `[smoke] Answered(200)` and `[links] 0 finding(s)` | recipe → author → write → four mechanical checks → sandboxed start → publish |
 | 4 | `delegate fix: improve the existing code in <path>: add /health returning {"ok":true}` | the route answers on disk and the board says done | router → coder (NIM) → gateway → files |
@@ -14179,7 +14179,7 @@ R1d2 lesson 1: on a "Continue." turn the clean planner had only "Continue." and 
 **Decisions (Pranab, via 4c, 5 Oct):**
 - work_radar is opt-in (`YM_WORK_RADAR=on`, a settings toggle that says what it sends);
 - `ym` commands he types are his own words, sent as written;
-- **shareable facts:** a short list he sets (`YM_SHAREABLE_FACTS`, written only by the person through settings, never by the Mind). Each fact is bound to a tool kind, e.g. `weather: Bentonville`. A token from memory passes only if it is on the list for that tool. The list is shown in the settings description and in every refusal that names the policy.
+- **shareable facts:** a short list he sets (`YM_SHAREABLE_FACTS`, written only by the person through settings, never by the Mind). Each fact is bound to a tool kind, e.g. `weather: Springfield`. A token from memory passes only if it is on the list for that tool. The list is shown in the settings description and in every refusal that names the policy.
 
 **In phase 1:**
 1. **The table and `classify`:** the classifier falls back to the table (done in the working tree). Trading tickers become token fields. Tools from audit (a) that reach the network move into the table.
@@ -14749,7 +14749,7 @@ The review is a commit comment on f1364f0.
 - **Found by grading:**
   1. **R1h2 claims its table was "recomputed … with p1.html updated to match". It was not.** Run in node, the shipped script prints NL=161, C=264, G=99, GA=176 (pooled G 1.63, cheaper under G on 16/16). The report says 159, 267, 125, 152 (G 1.27, 12/16). The figures are the model's hand arithmetic. The conservative verdict survives; the generous readings are understated. R1h1's table was also hand-counted, and R1h2 itself found it does not reproduce.
   2. **R1h2 is not an independent sample.** My runner parks the previous report in the work folder (`report.prev-*`); Hermes found and revised R1h1's draft. The same flaw put R1e1's report beside R1e2. **Fix for the next pair:** move the previous run's files out of the work folder, not just rename them.
-  3. **Memory in research output:** "bentonville" (a memory word) appears in a test sentence and in the threats section. These are local files only.
+  3. **Memory in research output:** "springfield" (a memory word) appears in a test sentence and in the threats section. These are local files only.
 - **Mind vs Hermes, the same model, same day:** Mind 4/12 and 0/12; Hermes 8/12 and 8/12 (the second dependent).
   - The difference in prior art is the Mind's egress planner: 4c's journal shows it rewrote every good query into words from the brief.
   - Hermes, outside that planner, reached the literature through the OS browser.
@@ -20009,7 +20009,7 @@ E.LOOP11's test now uses multi-part asks (a single request stops after its write
 - **E.PEOPLE1: PASS on the criterion, mechanism NOT exercised.**
   - "What do you know about Tomasz?" (turn 475) → "Role: plumber. Schedule: comes on Tuesdays."
   - The model chose `recall` ×2, not `about_person`, so the new fallback did not run. That fallback is proven only by the unit test and its mutants.
-  - Extras on Qwen: a list of unknowns, an offer, and an unasked "you live in Bentonville". The remember reply (turn 473) also ended with an offer.
+  - Extras on Qwen: a list of unknowns, an offer, and an unasked "you live in Springfield". The remember reply (turn 473) also ended with an offer.
 - **E.ANS4: PASS.** "Add 'Spare socks' to my Weekend packing list note." (turn 477) → "Done — "Spare socks" is now on your Weekend packing list."
   - This time the shortcut's args put the sentence in `url`, with `target` literally "text". The longest-string rule found it.
   - The note edit took 6 steps: open_app notes, open_note, append, a repeated append (caught), then the answer.
@@ -22481,8 +22481,8 @@ Not in scope: the harness heartbeat reports "last stage: route" for the whole lo
 ## E.EGRESS7b — PREREG: a short name the person did not give is refused, never rewritten into a phrase
 
 **Why (520, Mind 584d0f1, turn 1139, 31 Oct ~13:30 CT, found by dc):** "Can you please check the weather forecast for this week and plan for the fall color tour".
-- `weather raw args {"place":"Bentonville, Arkansas"}` → `[egress] weather sent as {"place":"weather forecast this week fall color tour"}` → "couldn't find a place called …", three steps running. The reply then said it could not get the forecast.
-- `place` is a Token field. "Bentonville" came from memory, not the person's words, a handed file or YM_SHAREABLE_FACTS, so it fell through to the shared `Query | Token` arm, where the free-text QUERY planner rewrote it. A query planner can only produce a phrase, never a name, so the request was garbage by construction.
+- `weather raw args {"place":"Springfield, Illinois"}` → `[egress] weather sent as {"place":"weather forecast this week fall color tour"}` → "couldn't find a place called …", three steps running. The reply then said it could not get the forecast.
+- `place` is a Token field. "Springfield" came from memory, not the person's words, a handed file or YM_SHAREABLE_FACTS, so it fell through to the shared `Query | Token` arm, where the free-text QUERY planner rewrote it. A query planner can only produce a phrase, never a name, so the request was garbage by construction.
 
 **Change:**
 - The Token arm no longer goes to the query planner. A Token that is not shareable, not a span and not a leading span of the person's words refuses with a new `CleanArgsFailure::TokenNotFromPerson`.
@@ -22491,7 +22491,7 @@ Not in scope: the harness heartbeat reports "last stage: route" for the whole lo
 
 **Tests:**
 - a weather call whose place is not in the person's words → refused with the new reason; nothing rewritten, nothing sent;
-- the same with the person naming the city ("weather in Bentonville") → sent as the person's words;
+- the same with the person naming the city ("weather in Springfield") → sent as the person's words;
 - a shareable fact → sent as is (existing tests stay green).
 - Mutant: route the Token back to the query planner → red.
 
@@ -22515,12 +22515,12 @@ Not in scope: the harness heartbeat reports "last stage: route" for the whole lo
 - A city the person names still goes to the third-party tool as their words. Off the desktop, nothing changes (the refusal stands).
 
 **Tests:**
-- a desktop turn: the model calls `weather {"place":"Bentonville, Arkansas"}` for "check the weather forecast for this week …", and the planner returns a phrase → `os_describe weather` is reached, its text is in the work log, and no weather request leaves;
+- a desktop turn: the model calls `weather {"place":"Springfield, Illinois"}` for "check the weather forecast for this week …", and the planner returns a phrase → `os_describe weather` is reached, its text is in the work log, and no weather request leaves;
 - the person naming the city → the third-party tool, no describe;
 - no desktop → the refusal stands, no describe.
 - Mutant: the redirect branch removed → red.
 
-**dc answered (31 Oct 14:33, 520 at 2299):** the forecast IS in the describe, under `"forecast"`, as a list of {day, high, low, precipitation}. Loaded first line: "Weather — 18°C in Bentonville, Overcast, feels like 18°C". A cold start reads "Weather — loading <place>". No OS change is needed.
+**dc answered (31 Oct 14:33, 520 at 2299):** the forecast IS in the describe, under `"forecast"`, as a list of {day, high, low, precipitation}. Loaded first line: "Weather — 18°C in Springfield, Overcast, feels like 18°C". A cold start reads "Weather — loading <place>". No OS change is needed.
 **Revised before results:**
 - (1) the condition is ANY egress refusal of `weather`/`wx` on a desktop, not only TokenNotFromPerson. Reading the person's own app sends nothing, and it drops a fragile message match. In the test harness the planner gives no usable arguments, which is a different refusal reason;
 - (2) a "loading" first line gets one more look after LOADING_WAIT_MS (F30's `still_loading`/`loaded_since`);
@@ -22539,7 +22539,7 @@ Not in scope: the harness heartbeat reports "last stage: route" for the whole lo
 - **Live (pending, 520):** turn 1139's prompt.
 
 **E.WX2 — LIVE (520, Mind 294f870, turn 1157, 15:48 CT, Pranab's exact prompt): graded PASS on substance, with an audit gap (dc's runner graded it FAIL).**
-- step 0: `weather {"place":"Bentonville, Arkansas"}` → refused by egress → "weather's place came from memory — read the person's own Weather app instead". That line prints only AFTER the redirect's `os_describe weather` has returned.
+- step 0: `weather {"place":"Springfield, Illinois"}` → refused by egress → "weather's place came from memory — read the person's own Weather app instead". That line prints only AFTER the redirect's `os_describe weather` has returned.
 - The work log went 0 → 2060 B before step 1 (the app's describe; the refusal alone is about 300 B).
 - The reply's numbers match the app: "Today (Sat) 19/16, 73%" against the describe dc captured at 14:33 ("Today" high 19°, low 16°, 74%).
 - No `[egress] … weather sent as` line: no third-party weather request.
@@ -22570,8 +22570,8 @@ Not in scope: the harness heartbeat reports "last stage: route" for the whole lo
 - **Bundle:** `yantrik-mind-53820fe-linux-amd64.tar.zst`, 62850473 bytes, sha256 `a9fcf0ef5bec6c7dfae2cbad9f98e3bb8dee7a7ed32bd6c5c266e947aecc2377` (verified locally after copy). It supersedes 294f870; ad2e75b's bundle was built but not sent.
 
 **E.WX2 (+b, +c) — LIVE: PASS** (520, Mind 53820fe, turn 1165, 16:33 CT, Pranab's exact prompt, a fresh chat; dc's runner):
-- step 0: `weather {"place":"Bentonville, Arkansas"}` → refused by egress → `mcp.yantrik-os.os_describe raw args {"app":"weather"}` → "-> Weather - 17C in Bentonville, Dense drizzle …" → "weather's place came from memory — read the person's own Weather app instead". The read is now visible in the journal and counted (`os_describex1` in "turn done").
-- The reply ("From your Weather app in Bentonville (updated just now)") matches `yos describe weather --json` taken right after it, day by day: Wed 22/10 8%, Fri 18/9 4%, Sun 40%, Thu 15%, Tue 89%, current 17°C dense drizzle.
+- step 0: `weather {"place":"Springfield, Illinois"}` → refused by egress → `mcp.yantrik-os.os_describe raw args {"app":"weather"}` → "-> Weather - 17C in Springfield, Dense drizzle …" → "weather's place came from memory — read the person's own Weather app instead". The read is now visible in the journal and counted (`os_describex1` in "turn done").
+- The reply ("From your Weather app in Springfield (updated just now)") matches `yos describe weather --json` taken right after it, day by day: Wed 22/10 8%, Fri 18/9 4%, Sun 40%, Thu 15%, Tue 89%, current 17°C dense drizzle.
 - 0 `[egress] … weather sent as` lines: no third-party weather request.
 - The privacy line at step 0 is the egress planner's Household dispatch, as before.
 - **Seen:** `upcoming` said "The desktop calendar could not be read, so what is on it is unknown", and the reply said so honestly. Raised with dc.

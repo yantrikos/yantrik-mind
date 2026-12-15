@@ -579,14 +579,14 @@ mod tests {
             let id = TurnIdentity::primary();
             let key = ConversationEngine::handed_key(&id);
             eng.handed_over.lock().unwrap().note_named(&key, "Read ~/trip.md", Some("/home/p"), ConversationEngine::now_ms());
-            eng.note_handed_over(&key, "/home/p/trip.md", "We fly to Bentonville on Friday");
+            eng.note_handed_over(&key, "/home/p/trip.md", "We fly to Springfield on Friday");
             let state = Mutex::new(GuardState::default());
-            match pre(&eng, &state, &id, "what will the weather be there", "weather", serde_json::json!({"place": "Bentonville"}), "t").await {
+            match pre(&eng, &state, &id, "what will the weather be there", "weather", serde_json::json!({"place": "Springfield"}), "t").await {
                 PreVerdict::Proceed(a) => Ok(a),
                 PreVerdict::Refuse { msg, .. } => Err(msg),
             }
         };
-        assert_eq!(run(1_790_602_795).await, Ok(serde_json::json!({"place": "Bentonville"})), "an unchanged handed file's token was rewritten");
+        assert_eq!(run(1_790_602_795).await, Ok(serde_json::json!({"place": "Springfield"})), "an unchanged handed file's token was rewritten");
         assert_eq!(run(4_102_444_800).await, Ok(serde_json::json!({"place": "planned"})), "a file written after it was named stayed a token source");
     }
 
@@ -604,7 +604,7 @@ mod tests {
             let eng = ConversationEngine::new(Arc::new(mem) as Arc<dyn MemoryFacade>, pool, "JARVIS")
                 .with_egress(Arc::new(EgressBroker::open(std::env::temp_dir(), false)));
             let state = Mutex::new(GuardState::default());
-            match pre(&eng, &state, &TurnIdentity::primary(), said, "weather", serde_json::json!({"place": "Bentonville, Arkansas"}), "t").await {
+            match pre(&eng, &state, &TurnIdentity::primary(), said, "weather", serde_json::json!({"place": "Springfield, Illinois"}), "t").await {
                 PreVerdict::Proceed(a) => Ok(a),
                 PreVerdict::Refuse { msg, .. } => Err(msg),
             }
@@ -612,8 +612,8 @@ mod tests {
         let refused = run("Can you please check the weather forecast for this week and plan for the fall color tour").await;
         let msg = refused.expect_err("a remembered place left the machine");
         assert!(msg.contains("ask the person to say it") && msg.contains("Shareable facts") && !msg.contains("Try again"), "{msg}");
-        let named = run("What's the weather in Bentonville, Arkansas this week?").await;
-        assert_eq!(named, Ok(serde_json::json!({"place": "Bentonville, Arkansas"})));
+        let named = run("What's the weather in Springfield, Illinois this week?").await;
+        assert_eq!(named, Ok(serde_json::json!({"place": "Springfield, Illinois"})));
         // A name is at most four words and 48 characters; a query-shaped phrase is not one.
         for name in ["NYC", "New York", "Rio de Janeiro Brazil", "AAPL", "owner/repo"] {
             assert!(crate::egress_planning::name_shaped(name), "{name}");
@@ -696,7 +696,7 @@ mod tests {
         let mem = MemoryHandle::spawn(":memory:", 8).unwrap();
         let _ = mem
             .remember_as_belief(mind_types::BeliefAssertion {
-                statement: "Pranab's private email is secret.owner@example.com".into(),
+                statement: "Alexis's private email is secret.owner@example.com".into(),
                 polarity: 1.0,
                 weight: 1.5,
                 source_event: None,

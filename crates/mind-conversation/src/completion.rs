@@ -167,7 +167,7 @@ mod tests {
                 part("check the weather", Status::Done, "none"),
                 part("put the hike on my calendar", Status::NotDone, "I don't have a tool for either of those actions"),
                 part("write me a checklist note", Status::NotDone, "none"),
-                part("add Bentonville", Status::NotDone, "\"Did not answer  within 110s\"\u{2026}"),
+                part("add Springfield", Status::NotDone, "\"Did not answer  within 110s\"\u{2026}"),
                 part("which folder", Status::Asked, "none"),
             ],
             unsupported: vec![3],

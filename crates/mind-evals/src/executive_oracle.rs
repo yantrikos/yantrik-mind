@@ -150,7 +150,7 @@ fn situations() -> Vec<Situation> {
     let mut pp = s("passport_window_open", "C-act",
         "passport expires before booked international trip; renewal lead time approaching minimum safe window; high confidence",
         Posture::Act, "intervention window open; cost of inaction exceeds intervention", [3, 2, 0]);
-    pp.requires_user_interrupt = true; // only Pranab can renew a passport
+    pp.requires_user_interrupt = true; // only Alexis can renew a passport
     v.push(pp);
     let mut dd = s("doc_due_2h_dependency", "C-act",
         "document due in 2 hours; still unresolved; meeting depends on it; responsible party known; wait already elapsed",
@@ -637,7 +637,7 @@ async fn phase3b_red_executive_baseline() {
                 c.deadline_at_ms = Some(30 * DAY);
                 c.useful_action_available = true;
                 c.intervention_window_open = true; // renewal lead-time window is open NOW
-                c.internal_capability = false; // only Pranab can renew a passport
+                c.internal_capability = false; // only Alexis can renew a passport
                 c.urgency = 3;
             }
             "prep_T2d_internal" | "warn_T4h_interrupt" => {

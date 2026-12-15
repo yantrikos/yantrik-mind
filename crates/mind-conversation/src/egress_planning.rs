@@ -631,7 +631,7 @@ pub(crate) fn leading_span(token: &str, sources: &[&str], named: &[String]) -> O
 
 /// E.EGRESS5 (Pranab, 5 Oct): the facts the person marked OK to send to a kind of service, from
 /// `YM_SHAREABLE_FACTS` -- set only by the person, through settings (the Mind never writes its own
-/// config) -- as `kind: value, value; kind: value`, e.g. `weather: Bentonville`. The kind is the
+/// config) -- as `kind: value, value; kind: value`, e.g. `weather: Springfield`. The kind is the
 /// tool family's first name.
 pub(crate) fn shareable_facts() -> Vec<(String, String)> {
     shareable_facts_from(&mind_net::person_var("YM_SHAREABLE_FACTS").unwrap_or_default())
@@ -955,7 +955,7 @@ pub(crate) enum CleanArgsFailure {
     FetchBudget,
     /// E.EGRESS5 (Pranab, 5 Oct): a tool the person has not turned on (the work radar).
     NotOptedIn,
-    /// E.EGRESS7b (520, turn 1139: a remembered "Bentonville, Arkansas" became the place "weather
+    /// E.EGRESS7b (520, turn 1139: a remembered "Springfield, Illinois" became the place "weather
     /// forecast this week fall color tour"): a short name -- a place, a ticker, a handle -- from
     /// neither the person's words, a file they handed over, nor a fact they marked shareable.
     TokenNotFromPerson,

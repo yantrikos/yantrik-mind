@@ -656,7 +656,7 @@ mod tests {
     #[test]
     fn classifier_is_conservative_and_deterministic() {
         assert_eq!(
-            Sensitivity::classify("Pranab's oncology appointment is on July 18"),
+            Sensitivity::classify("Alexis's oncology appointment is on July 18"),
             Sensitivity::Health
         );
         assert_eq!(

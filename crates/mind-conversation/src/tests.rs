@@ -15590,7 +15590,7 @@ async fn the_learning_curve_names_verdicts_that_cannot_score() {
 /// fixtures I wrote — the previous version of this idea died exactly because real artifacts
 /// contradicted it.
 #[test]
-#[ignore]
+#[ignore = "needs the staging box T1 build streams (dir in YM_LEG_STREAMS), not committed"]
 fn placeholder_mismatch_flags_the_real_seven_of_eleven_leg_and_nothing_else() {
     let dir = std::env::var("YM_LEG_STREAMS").expect("set YM_LEG_STREAMS to the streams dir");
     let expect_flagged = ["p3"];

@@ -10417,7 +10417,14 @@ mod actor_ordering_tests {
         }
         let all = mem.messages_since(0, 10_000).await.unwrap();
         assert_eq!(all.len(), 200, "every write must land exactly once");
-        let d = mem.backlog_depth();
+        // The gauge is decremented just after the reply is sent, so the last reply can be seen
+        // a moment before the gauge reads zero (flaky on slow CI runners). Wait for it to drain.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut d = mem.backlog_depth();
+        while d.queued_or_running != 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            d = mem.backlog_depth();
+        }
         assert!(d.high_water >= 1, "the queue was exercised: {d:?}");
         assert_eq!(d.queued_or_running, 0, "backlog must drain to zero: {d:?}");
     }
@@ -10434,7 +10441,7 @@ mod lane_experiment {
     /// two-lane pump and once against a forced single-FIFO classification (Cmd::lane() ->
     /// always Interactive) to record both sides of the comparison in the experiment ledger.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore]
+    #[ignore = "latency experiment: seeds a large store, slow; run manually"]
     async fn experiment_bulk_op_does_not_delay_live_reads() {
         let dir = mind_types::scratch::dir("lane_exp");
         let _ = std::fs::remove_dir_all(&dir);

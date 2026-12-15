@@ -514,6 +514,24 @@ fn grant_in_force(g: &serde_json::Value, now: u64) -> Option<(String, String)> {
     ok.then(|| (scope.to_string(), id.to_string()))
 }
 
+// Who counts as "root" for `read_root_file`: always uid 0 / gid 0 in a real build. Only a test build
+// can let a test (on its own thread) name the user it runs as, so a fixture it owns in a private
+// directory can meet the same checks; the checks themselves are unchanged.
+#[cfg(all(unix, test))]
+thread_local! {
+    static TEST_OWNER: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+}
+#[cfg(unix)]
+fn trusted_owner() -> (u32, u32) {
+    #[cfg(all(unix, test))]
+    {
+        if let Some(o) = TEST_OWNER.with(|o| o.get()) {
+            return o;
+        }
+    }
+    (0, 0)
+}
+
 /// E.EGRESS5d (the thirteenth pass): read a root-owned file without a race -- its folder must be a
 /// root-owned directory nobody else can write; the file is opened without following a link,
 /// checked on the open handle (a regular file, owned by root, nobody else can write), and read from
@@ -527,12 +545,13 @@ fn read_root_file(file: &std::path::Path) -> std::io::Result<String> {
         let unsafe_file = |why: &str| std::io::Error::new(std::io::ErrorKind::PermissionDenied, why.to_string());
         let dir = file.parent().unwrap_or(std::path::Path::new("/"));
         let d = std::fs::symlink_metadata(dir)?;
-        if !d.is_dir() || d.uid() != 0 || d.gid() != 0 || d.mode() & 0o022 != 0 {
+        let (root_uid, root_gid) = trusted_owner();
+        if !d.is_dir() || d.uid() != root_uid || d.gid() != root_gid || d.mode() & 0o022 != 0 {
             return Err(unsafe_file("its folder is not a root:root directory only root can write"));
         }
         let mut f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(file)?;
         let m = f.metadata()?;
-        if !m.is_file() || m.uid() != 0 || m.mode() & 0o022 != 0 {
+        if !m.is_file() || m.uid() != root_uid || m.mode() & 0o022 != 0 {
             return Err(unsafe_file("it is not a root-owned regular file only root can write"));
         }
         // E.GRANT1 (#667): at most 64 KiB, on the open handle like the rest.
@@ -673,6 +692,54 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    /// Names the user the test runs as the trusted owner for this thread (a hosted runner is not
+    /// root), and restores the real rule (root) when dropped. The checks are the same ones.
+    struct TestOwner;
+    impl TestOwner {
+        fn new() -> Self {
+            #[cfg(unix)]
+            TEST_OWNER.with(|o| o.set(Some((unsafe { libc::geteuid() }, unsafe { libc::getegid() }))));
+            TestOwner
+        }
+    }
+    impl Drop for TestOwner {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            TEST_OWNER.with(|o| o.set(None));
+        }
+    }
+
+    /// A fresh private (0700) directory this test owns, under the system temp dir.
+    fn private_dir(tag: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    /// The real rule still refuses what is not root's: a folder or file the running user owns, and
+    /// a world-writable folder, whoever owns it.
+    #[test]
+    fn a_file_not_root_owned_or_in_a_writable_folder_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = private_dir("ym-refuse");
+        let file = dir.join("f.json");
+        std::fs::write(&file, "{}").unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(read_root_file(&file).is_err(), "a non-root-owned folder was trusted");
+        }
+        let _own = TestOwner::new();
+        assert!(read_root_file(&file).is_ok(), "the test's own private folder was refused");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(read_root_file(&file).is_err(), "a world-writable folder was trusted");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(read_root_file(&file).is_err(), "a world-writable file was trusted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let m: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         move |k| m.get(k).cloned()
@@ -752,8 +819,8 @@ mod tests {
     /// 1, enforced, the proxy refusing private ranges, and the proxy the Mind routes through.
     #[test]
     fn the_egress_signal_is_trusted_only_when_whole() {
-        let dir = std::env::temp_dir().join(format!("ym-egress-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let _own = TestOwner::new();
+        let dir = private_dir("ym-egress");
         let file = dir.join("mind-egress.json");
         let ours = env_of(&[("HTTPS_PROXY", "http://127.0.0.1:7450")]);
         let say = |json: &str| std::fs::write(&file, json).unwrap();
@@ -807,7 +874,7 @@ mod tests {
         say(whole);
         #[cfg(unix)]
         {
-            // (Run as root on staging, so the files are root's.)
+            // (The test names its own user as the owner; see TestOwner.)
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
             assert!(!egress_trust_from(&file, &ours).is_some(), "a signal others can write was trusted");
@@ -816,9 +883,10 @@ mod tests {
             assert!(!egress_trust_from(&file, &ours).is_some(), "a signal in a folder others can write was trusted");
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
             // E.NET1g (#665): the folder's group must be root's too.
-            std::os::unix::fs::chown(&dir, None, Some(1)).unwrap();
+            // (Without root to chown: expect a different group than the folder's, which must refuse.)
+            TEST_OWNER.with(|o| o.set(Some((unsafe { libc::geteuid() }, unsafe { libc::getegid() }.wrapping_add(1)))));
             assert!(!egress_trust_from(&file, &ours).is_some(), "a signal in a folder of another group was trusted");
-            std::os::unix::fs::chown(&dir, None, Some(0)).unwrap();
+            TEST_OWNER.with(|o| o.set(Some((unsafe { libc::geteuid() }, unsafe { libc::getegid() }))));
             let link = dir.join("linked.json");
             std::os::unix::fs::symlink(&file, &link).unwrap();
             assert!(!egress_trust_from(&link, &ours).is_some(), "a link to the signal was followed");
@@ -831,8 +899,8 @@ mod tests {
     /// `always` grant in force counts; a malformed or expired grant is dropped.
     #[test]
     fn only_an_always_grant_in_force_counts_off_the_desktop() {
-        let dir = std::env::temp_dir().join(format!("ym-grants-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let _own = TestOwner::new();
+        let dir = private_dir("ym-grants");
         let file = dir.join("grants.json");
         let now = 1_759_650_100;
         let always = r#"{"id":"g-9b0d5e1a7c32","agent":"mind","capability":"web_search_own_words","scope":"always","scope_id":null,"granted_at":1759600000,"expires_at":null,"granted_by":"person"}"#;
@@ -947,8 +1015,8 @@ mod tests {
     /// exists -- the Mind's own env is ignored for it -- and from the env only while there is no file.
     #[test]
     fn person_only_settings_come_from_the_persons_file() {
-        let dir = std::env::temp_dir().join(format!("ym-person-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let _own = TestOwner::new();
+        let dir = private_dir("ym-person");
         let file = dir.join("mind-person.env");
         let env = |k: &str| match k {
             "YM_SHAREABLE_FACTS" => Ok("weather: Attacker City".to_string()),
@@ -976,7 +1044,7 @@ mod tests {
         let _ = std::fs::rename(dir.join("aside.env"), &file);
         #[cfg(unix)]
         {
-            // (Run as root on staging, so the files are root's.) A file others can write, a folder
+            // (The test names its own user as the owner; see TestOwner.) A file others can write, a folder
             // others can write, and a link to the file are each not trusted.
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();

@@ -1432,6 +1432,22 @@ pub(crate) fn settled(obs: &str) -> bool {
     obs.lines().any(|l| l.to_ascii_lowercase().contains("settled: true"))
 }
 
+/// LEAN2: an act whose whole purpose is to put something in front of the person -- once the shell
+/// has settled it there is nothing left to check. Content-making acts (a note, an edit, a command)
+/// stay with the loop's own checks: they have a document to save and a result to report.
+pub(crate) fn is_presenting_act(tool: &str, args: &serde_json::Value) -> bool {
+    act_target(tool, args).is_some_and(|(_, action)| {
+        matches!(action.as_str(), "show_to_person" | "show" | "open" | "launch" | "focus" | "raise" | "bring_to_front")
+    })
+}
+
+/// LEAN2: did the shell accept this act AND say it had settled? Both lines must say so: a refused
+/// act, a `settled: False` and a result with no verdict at all are none of them done.
+pub(crate) fn accepted_and_settled(obs: &str) -> bool {
+    let has = |needle: &str| obs.lines().any(|l| l.trim().to_ascii_lowercase().contains(needle));
+    has("accepted: true") && has("settled: true") && !unsettled(obs) && !nothing_was_run(obs)
+}
+
 /// E.EGRESS3c (yantrik-os #654, #657): `files_stat`'s word on where a path really is and when it
 /// last changed -- (exists, via_link, real, changed: ctime in unix seconds). None when it does not
 /// say all four: an older desktop, `unknown` (a hard link among them), an error.
@@ -4715,5 +4731,13 @@ mod sys1_tests {
         for field in ["\"cpu_percent\": 7", "\"disk\": \"21.6 GB / 29.8 GB\"", "\"disk_percent\": 72", "\"memory\": \"1.6 GB / 5.8 GB\"", "\"memory_percent\": 27"] {
             assert!(c.contains(field), "{field} was trimmed away");
         }
+    }
+
+    #[test]
+    fn accepted_and_settled_needs_both_lines() {
+        assert!(accepted_and_settled("Done \u{2014} Notes open\naccepted: True, settled: True\nrevision: 2"));
+        assert!(!accepted_and_settled("Notes\naccepted: True, settled: False"));
+        assert!(!accepted_and_settled("Notes\naccepted: False, settled: True"));
+        assert!(!accepted_and_settled("Notes open"));
     }
 }

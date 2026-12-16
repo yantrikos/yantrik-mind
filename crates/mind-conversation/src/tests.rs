@@ -18158,6 +18158,26 @@ mod desktop_consent_and_stall_wiring {
         assert!(plain.contains("working set"), "the photo follow-up regressed: {plain}");
     }
 
+    /// LEAN2: "Open the Notes app" -- the shell accepted the show and settled it. The reply is next;
+    /// the model's scripted follow-up look (os_apps) must never be sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_settled_show_goes_straight_to_the_reply() {
+        let show = Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "notes", "action": "show_to_person", "args": {}}));
+        let look = Step::Call("mcp.yantrik-os.os_apps", serde_json::json!({}));
+        let r = run_with("Open the Notes app", vec![show, look], vec!["Notes is open."], vec!["Done \u{2014} Notes shown\naccepted: True, settled: True\nrevision: 1\n{}"]).await;
+        assert_eq!(acts_reached(&r).len(), 1, "{:?}", r.reached);
+        assert!(!r.reached.iter().any(|(t, _)| t.ends_with("os_apps")), "re-checked a settled act: {:?}", r.reached);
+    }
+
+    /// LEAN2: unsettled is not settled -- the loop keeps going after `settled: False`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unsettled_show_keeps_the_loop_going() {
+        let show = Step::Call("mcp.yantrik-os.os_act", serde_json::json!({"app": "notes", "action": "show_to_person", "args": {}}));
+        let look = Step::Call("mcp.yantrik-os.os_apps", serde_json::json!({}));
+        let r = run_with("Open the Notes app", vec![show, look], vec!["Notes is open."], vec!["Notes\naccepted: True, settled: False\nrevision: 1\n{}"]).await;
+        assert!(r.reached.iter().any(|(t, _)| t.ends_with("os_apps")) || r.reached.len() > 1, "{:?}", r.reached);
+    }
+
     /// E.LOOP9 (VM 541, 1ca45b0): one note made, then the same title twice more with new wording --
     /// one call reaches the desktop, and the model is told the note exists.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

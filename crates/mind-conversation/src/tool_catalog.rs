@@ -207,7 +207,7 @@ pub(crate) fn gate_catalog(user_text: &str, gated_lines: &str) -> (String, Strin
         String::new()
     } else {
         format!(
-            "OTHER TOOLS (abbreviated to names only, but ALL callable directly by name with JSON args — nothing here is missing; discover_tools {{query}} shows how one works): {}",
+            "OTHER TOOLS (abbreviated to names only, but ALL callable directly by name with JSON args — nothing here is missing; call one by name and its full schema comes with your next step, or discover_tools {{query}} shows how it works): {}",
             tail.join(", ")
         )
     };
@@ -447,6 +447,9 @@ fn core_meta_schemas() -> Vec<Value> {
 /// prose-and-fallback-only (kept lightweight — a tail tool is reached via discover_tools + the
 /// retained free-text path). Deduped by function name (first wins).
 pub(crate) fn tool_schemas(user_text: &str, gated_src: &str) -> Vec<Value> {
+    if is_desktop_catalog(gated_src) {
+        return lean_tool_schemas(user_text, gated_src);
+    }
     let (detailed, _tail) = gate_catalog(user_text, gated_src);
     let mut out = core_meta_schemas();
     for line in detailed.lines() {
@@ -458,6 +461,72 @@ pub(crate) fn tool_schemas(user_text: &str, gated_src: &str) -> Vec<Value> {
         !name.is_empty() && seen.insert(name)
     });
     out
+}
+
+/// The tools whose schemas are ALWAYS sent when a desktop is attached: the desktop's own three
+/// (`os_act` does the thing, `os_describe` says how an app is driven, `os_apps` lists them) plus
+/// `recall`, `remember` and `discover_tools`. Chosen from use: on the desktop every turn is a
+/// request to do something on the machine (the first three), and the two memory tools are the
+/// only others that fire on turns that never mention a tool by topic ("remember I prefer…",
+/// "what did I say about…"). `discover_tools` is the way to an unlisted tool. Everything else
+/// is sent only when this message scores against it, or after the model asks for it by name.
+pub(crate) const LEAN_CORE: &[&str] = &["recall", "remember", "discover_tools"];
+const LEAN_DESKTOP: &[&str] = &["os_act", "os_describe", "os_apps"];
+
+/// The last path segment of a (possibly `mcp.server.`-prefixed) tool name.
+fn base_name(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+/// Is the desktop attached, i.e. does the catalogue offer `os_act`?
+pub(crate) fn is_desktop_catalog(gated_src: &str) -> bool {
+    gated_src
+        .lines()
+        .filter_map(tool_name_of_line)
+        .any(|n| base_name(n) == "os_act")
+}
+
+fn schema_name(s: &Value) -> &str {
+    s["function"]["name"].as_str().unwrap_or("")
+}
+
+/// Desktop turns: the always-on core plus only the schemas this message scores against.
+fn lean_tool_schemas(user_text: &str, gated_src: &str) -> Vec<Value> {
+    let q = tokenize(user_text);
+    let mut candidates = core_meta_schemas();
+    for line in gated_src.lines() {
+        candidates.extend(line_schemas(line));
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    candidates.retain(|s| !schema_name(s).is_empty() && seen.insert(schema_name(s).to_string()));
+    let always = |n: &str| LEAN_CORE.contains(&n) || LEAN_DESKTOP.contains(&base_name(n));
+    let mut core: Vec<Value> = Vec::new();
+    let mut scored: Vec<(usize, Value)> = Vec::new();
+    for s in candidates {
+        let name = schema_name(&s).to_string();
+        if always(&name) {
+            core.push(s);
+            continue;
+        }
+        let desc = s["function"]["description"].as_str().unwrap_or("");
+        let sc = score(&q, &format!("{name} {desc}"), &name);
+        // One shared word ("open", "app") is noise on a desktop turn; two words, or the name, is a match.
+        if sc >= 2 {
+            scored.push((sc, s));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    core.extend(scored.into_iter().take(TOP_K).map(|(_, s)| s));
+    core
+}
+
+/// The schema of ONE tool by name, from the core set or the catalogue: how a tool outside the
+/// gated set is brought in at the next step once the model has asked for it.
+pub(crate) fn schema_for(name: &str, gated_src: &str) -> Option<Value> {
+    core_meta_schemas()
+        .into_iter()
+        .chain(gated_src.lines().flat_map(line_schemas))
+        .find(|s| schema_name(s) == name)
 }
 
 /// Replace prose-derived MCP parameter guesses with the exact bounded schema discovered from the
@@ -1750,5 +1819,44 @@ mod alias_tests {
             .collect();
         let (detailed, _tail) = gate_catalog("hello", &src);
         assert_eq!(detailed.lines().count(), LOCAL_PINNED_MAX, "{detailed}");
+    }
+
+    // ── LEAN1: a desktop turn sends only the gated schemas ──
+    fn desktop_catalog() -> String {
+        format!(
+            "{}\n- mcp.yantrik-os.os_act {{app, action, args?}}: do one thing in an app on this computer [on this computer]\n- mcp.yantrik-os.os_describe {{app}}: what an app can do [on this computer]\n- mcp.yantrik-os.os_apps {{}}: the apps on this computer [on this computer]",
+            crate::plugins::PluginRegistry::builtin().enabled_catalog()
+        )
+    }
+
+    #[test]
+    fn a_simple_desktop_request_gets_the_core_and_nothing_else() {
+        let src = desktop_catalog();
+        let schemas = tool_schemas("Open the Notes app", &src);
+        let names: Vec<&str> = schemas.iter().map(|s| s["function"]["name"].as_str().unwrap()).collect();
+        for core in ["mcp.yantrik-os.os_act", "mcp.yantrik-os.os_describe", "mcp.yantrik-os.os_apps", "recall", "remember"] {
+            assert!(names.contains(&core), "{core} missing from {names:?}");
+        }
+        assert!(names.len() <= 10, "{names:?}");
+        let bytes = serde_json::to_string(&schemas).unwrap().len();
+        let before = serde_json::to_string(&tool_schemas("Open the Notes app", &crate::plugins::PluginRegistry::builtin().enabled_catalog())).unwrap().len();
+        println!("lean schemas {bytes} B ({} tools) vs ungated {before} B", names.len());
+        assert!(bytes < before / 2, "{bytes} vs {before}");
+    }
+
+    #[test]
+    fn a_gated_out_tool_is_one_lookup_away() {
+        let src = desktop_catalog();
+        let names: Vec<String> = tool_schemas("Open the Notes app", &src).iter().map(|s| s["function"]["name"].as_str().unwrap().to_string()).collect();
+        assert!(!names.iter().any(|n| n == "family"), "{names:?}");
+        assert!(schema_for("family", &src).is_some());
+        assert!(schema_for("add_reminder", &src).is_some());
+        assert!(schema_for("no_such_tool", &src).is_none());
+    }
+
+    #[test]
+    fn a_relevant_tool_still_gets_its_schema_on_the_desktop() {
+        let names: Vec<String> = tool_schemas("what's the weather in pune?", &desktop_catalog()).iter().map(|s| s["function"]["name"].as_str().unwrap().to_string()).collect();
+        assert!(names.iter().any(|n| n == "weather"), "{names:?}");
     }
 }

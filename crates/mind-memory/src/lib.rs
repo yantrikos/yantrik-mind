@@ -805,6 +805,14 @@ struct RecordSpec<'a> {
     meta: &'a serde_json::Value,
 }
 
+/// How long a save waits for room in the engine's queue. Under the 5 s a harness waits for a save.
+const QUEUE_FULL_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// The engine's own words for "nothing was written, try again" (yantrikdb, ingest queue).
+fn queue_is_full(why: &str) -> bool {
+    why.contains("ingest queue full")
+}
+
 fn record_memory(db: &YantrikDB, spec: RecordSpec<'_>) -> std::result::Result<String, String> {
     let RecordSpec {
         text,
@@ -5921,7 +5929,19 @@ impl MemoryHandle {
     /// say so instead of reporting its own failure.
     pub async fn remember_memory(&self, spec: MemoryWrite) -> Result<String> {
         record_memory_meta(&spec).map_err(MindError::Invalid)?;
-        self.call(|reply| Cmd::RecordMemory { spec, reply }).await
+        // A burst of writes fills the engine's queue faster than its workers empty it, and the engine
+        // says to try again shortly. A save refused for that is a memory lost, so it is tried again
+        // here, for a while and off the actor's thread, before the caller hears of it.
+        let give_up = std::time::Instant::now() + QUEUE_FULL_WAIT;
+        loop {
+            let again = spec.clone();
+            match self.call(|reply| Cmd::RecordMemory { spec: again, reply }).await {
+                Err(e) if queue_is_full(&e.to_string()) && std::time::Instant::now() < give_up => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                done => return done,
+            }
+        }
     }
 
     /// Recall flat memories, through the same wall and read receipts as belief recall.
@@ -7319,6 +7339,13 @@ mod tests {
             .await
             .unwrap();
         assert!(hits.iter().any(|h| h.rid == rids[500]), "memory #500 was not recalled");
+    }
+
+    /// Only the engine's "no room just now" is tried again; every other refusal is the answer.
+    #[test]
+    fn only_a_full_queue_is_worth_another_try() {
+        assert!(queue_is_full("memory: ingest queue full (256 pending ops, max=256); retry after 50ms"));
+        assert!(!queue_is_full("refused: looks like a secret"));
     }
 
     /// What goes in with a memory comes back with it — the whole reason metadata is carried.

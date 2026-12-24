@@ -133,7 +133,7 @@ pub mod news;
 pub use news::{render_news, GoogleNews, NewsClient, NewsItem, ScriptedNews};
 
 pub mod weather;
-pub use weather::{DayForecast, OpenMeteo, ScriptedWeather, WeatherClient};
+pub use weather::{outlook_lines, DayForecast, OpenMeteo, ScriptedWeather, WeatherClient};
 
 pub mod wikipedia;
 pub use wikipedia::{ScriptedWiki, WikiClient, Wikipedia};
@@ -145,7 +145,7 @@ pub mod translate;
 pub use translate::{GoogleTranslate, ScriptedTranslator, Translator};
 
 pub mod mcp;
-pub use mcp::{McpHub, McpServerConfig, McpTool, ON_THIS_COMPUTER};
+pub use mcp::{opt_out_of_auto_attach, McpHub, McpServerConfig, McpTool, ON_THIS_COMPUTER, YOS_MCP_NO_ATTACH};
 
 #[async_trait]
 pub trait Fetcher: Send + Sync {
@@ -161,55 +161,58 @@ pub trait Fetcher: Send + Sync {
 
 /// Pull the host out of an http(s) URL (handles userinfo + bracketed IPv6).
 fn host_of(url: &str) -> Option<String> {
-    let after = url.split_once("://")?.1;
-    let authority = after.split(['/', '?', '#']).next()?;
-    let authority = authority.rsplit('@').next()?; // drop userinfo
-    let host = if let Some(rest) = authority.strip_prefix('[') {
-        rest.split(']').next()?.to_string() // IPv6 literal
-    } else {
-        authority.split(':').next()?.to_string()
-    };
-    (!host.is_empty()).then_some(host)
+    // E.NET1h (N1): as ureq reads it (WHATWG), never split by hand.
+    mind_net::url_host_port(url).map(|(h, _)| h).filter(|h| !h.is_empty())
 }
 
-/// SSRF guard: is this resolved IP private/internal and therefore off-limits?
+/// SSRF guard: is this resolved IP private/internal and therefore off-limits? E.NET1e: judged in
+/// mind-net, against the one shared list.
 fn is_blocked_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v) => {
-            v.is_loopback()
-                || v.is_private()
-                || v.is_link_local()
-                || v.is_unspecified()
-                || v.is_broadcast()
-                || v.is_documentation()
-        }
-        IpAddr::V6(v) => {
-            let s = v.segments();
-            v.is_loopback() || v.is_unspecified()
-                || (s[0] & 0xfe00) == 0xfc00 // unique-local fc00::/7
-                || (s[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
-        }
-    }
+    mind_net::is_special_ip(ip)
 }
 
 /// The SSRF guard, reachable from sibling modules (the media pipeline hands untrusted URLs to
 /// external downloaders and must clear them through the same wall as `fetch`).
-pub(crate) fn ssrf_check_pub(url: &str) -> anyhow::Result<()> {
+/// E.NET1i (the review's P1): returns the URL in the canonical form it was judged in -- the only form
+/// a child (yt-dlp, ffmpeg) may be handed, since they do not read it the WHATWG way.
+pub(crate) fn ssrf_check_pub(url: &str) -> anyhow::Result<String> {
     ssrf_check(url)
 }
 
 /// Refuse to fetch internal/private targets (resolves the host first, so a public name that
 /// points at a private IP is also blocked).
-fn ssrf_check(url: &str) -> anyhow::Result<()> {
-    let host = host_of(url).ok_or_else(|| anyhow::anyhow!("bad url"))?;
-    if let Ok(addrs) = (host.as_str(), 443u16).to_socket_addrs() {
-        for a in addrs {
-            if is_blocked_ip(a.ip()) {
-                anyhow::bail!("refusing to fetch a private/internal address (SSRF guard): {host}");
-            }
-        }
-    }
-    Ok(())
+fn ssrf_check(url: &str) -> anyhow::Result<String> {
+    // E.NET1b: a host that does not resolve here is refused too -- a split-DNS name only a proxy
+    // knows (homeassistant.lan) or a rebinding name must not slip past the check. E.NET1e: unless the
+    // request takes a proxy the OS vouches for, which refuses private ranges itself.
+    ssrf_check_routed(url, &system_resolve, &mind_net::is_direct_under, &mind_net::egress_trust)
+}
+
+/// The route a check judges by (E.NET1g, L1): the trust is read once and the route decided from it.
+type IsDirect<'a> = &'a dyn Fn(&str, Option<&mind_net::EgressTrust>) -> bool;
+type Trust<'a> = &'a dyn Fn() -> Option<mind_net::EgressTrust>;
+
+/// `ssrf_check` with its resolver and route given (for tests). Returns the canonical URL it judged.
+pub(crate) fn ssrf_check_routed(
+    url: &str,
+    resolve: &dyn Fn(&str, u16) -> std::io::Result<Vec<std::net::SocketAddr>>,
+    is_direct: IsDirect,
+    trust: Trust,
+) -> anyhow::Result<String> {
+    // E.NET1h (N1): every reading below (host, port, route) is `url::Url`'s, as ureq's is. E.NET1i
+    // (P1): and the canonical form is what is returned, for whoever fetches it next.
+    let canonical = url::Url::parse(url.trim()).map_err(|_| anyhow::anyhow!("not a url that can be fetched"))?.to_string();
+    let url = canonical.as_str();
+    let trust = trust();
+    let direct = is_direct(url, trust.as_ref());
+    ssrf_resolve(url, resolve, &|a| is_blocked_ip(a.ip()), leaves_unresolved(url, direct, trust.as_ref()))?;
+    Ok(canonical)
+}
+
+/// E.NET1e / E.NET1g: may a name that does not resolve here go on? Only on the proxied path, through
+/// a proxy the OS vouches for, and when no LAN rule could let it in by name (M1).
+fn leaves_unresolved(url: &str, direct: bool, trust: Option<&mind_net::EgressTrust>) -> bool {
+    !direct && trust.is_some_and(|t| t.leaves_to_proxy(url))
 }
 
 /// Remove every `<tag …>…</tag>` block (case-insensitive, boundary-checked so `<nav>` ≠ `<navbar>`).
@@ -476,20 +479,141 @@ fn compact_blanks(text: &str) -> String {
     compact
 }
 
-/// Direct fetch with real browser headers + redirect-following → declutter → readable text.
+/// E.NET1: the most redirects a fetch follows.
+const MAX_REDIRECTS: usize = 5;
+
+/// E.NET1: a URL's port -- written, or the scheme's.
+fn port_of(url: &str) -> u16 {
+    // E.NET1h (N1): as ureq reads it.
+    mind_net::url_host_port(url).map_or(80, |(_, p)| p)
+}
+
+/// E.NET1: the system's resolver, as the fetch uses it.
+fn system_resolve(host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    Ok((host, port).to_socket_addrs()?.collect())
+}
+
+/// E.NET1: where a redirect's `Location` points, from the URL that answered. E.NET1h (N1): joined the
+/// WHATWG way (`Url::join`), as a browser and ureq would -- the result is the canonical form every
+/// check and the next request use.
+fn redirect_target(base: &str, location: &str) -> Option<String> {
+    url::Url::parse(base).ok()?.join(location.trim()).ok().map(|u| u.to_string())
+}
+
+/// E.NET1: resolve a URL's host once and check every address; refused when any is private/internal.
+///
+/// E.NET1e (yantrik-os #662): the check always runs here -- `localhost`, a hosts-file name and a
+/// literal address resolve with no DNS and are judged as before. Only a name that does NOT resolve
+/// here may go on, and only when `unresolved_to_proxy` (the request takes the proxy, and the OS says
+/// that proxy is its own and refuses private ranges): under those rules the Mind may have no DNS, and
+/// the proxy is the check. Then the answer is `None` -- nothing to pin.
+fn ssrf_resolve(
+    url: &str,
+    resolve: &dyn Fn(&str, u16) -> std::io::Result<Vec<std::net::SocketAddr>>,
+    blocked: &dyn Fn(&std::net::SocketAddr) -> bool,
+    unresolved_to_proxy: bool,
+) -> anyhow::Result<Option<Vec<std::net::SocketAddr>>> {
+    let host = host_of(url).ok_or_else(|| anyhow::anyhow!("bad url"))?;
+    let addrs = match resolve(&host, port_of(url)) {
+        Ok(addrs) if !addrs.is_empty() => addrs,
+        _ if unresolved_to_proxy => return Ok(None),
+        Ok(_) => anyhow::bail!("couldn't resolve {host}"),
+        Err(e) => anyhow::bail!("couldn't resolve {host}: {e}"),
+    };
+    if addrs.iter().any(|a| blocked(a)) {
+        anyhow::bail!("refusing to fetch a private/internal address (SSRF guard): {host}");
+    }
+    Ok(Some(addrs))
+}
+
+
+/// Direct fetch with real browser headers → declutter → readable text.
+/// E.NET1 (the seventh pass's item 4): redirects are followed HERE, one hop at a time, each hop's host
+/// resolved once and checked, and a direct connection made to exactly the addresses checked -- the
+/// client's own redirect-following went to wherever a page pointed (a LAN address included), and a
+/// second DNS lookup let a rebinding name pass the check and then connect inside.
 fn fetch_direct(url: &str) -> anyhow::Result<String> {
-    let resp = mind_net::get(url)
-        .timeout(std::time::Duration::from_secs(20))
-        .set("User-Agent", BROWSER_UA)
-        .set(
-            "Accept",
-            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-        )
-        .set("Accept-Language", "en-US,en;q=0.9")
-        .call()?;
+    fetch_direct_with(url, &system_resolve, &|a| is_blocked_ip(a.ip()), &mind_net::is_direct_under, &mind_net::egress_trust)
+}
+
+const BROWSER_HEADERS: [(&str, &str); 3] = [
+    ("User-Agent", BROWSER_UA),
+    ("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"),
+    ("Accept-Language", "en-US,en;q=0.9"),
+];
+
+fn fetch_direct_with(
+    url: &str,
+    resolve: &dyn Fn(&str, u16) -> std::io::Result<Vec<std::net::SocketAddr>>,
+    blocked: &dyn Fn(&std::net::SocketAddr) -> bool,
+    is_direct: IsDirect,
+    trust: Trust,
+) -> anyhow::Result<String> {
+    let resp = get_checked_with(url, resolve, blocked, is_direct, trust, std::time::Duration::from_secs(20), &BROWSER_HEADERS)?;
     let mut bytes = Vec::new();
     resp.into_reader().take(2_000_000).read_to_end(&mut bytes)?; // 2 MB cap (memory wall)
     Ok(extract_readable(&String::from_utf8_lossy(&bytes)))
+}
+
+/// E.NET1g (review L2): the one checked GET for an address from outside (a page, the model, a paper
+/// link) -- the fetch tool, images, papers. Redirects are followed HERE, each hop checked.
+pub(crate) fn get_checked(
+    url: &str,
+    timeout: std::time::Duration,
+    headers: &[(&str, &str)],
+) -> anyhow::Result<ureq::Response> {
+    get_checked_with(url, &system_resolve, &|a| is_blocked_ip(a.ip()), &mind_net::is_direct_under, &mind_net::egress_trust, timeout, headers)
+}
+
+fn get_checked_with(
+    url: &str,
+    resolve: &dyn Fn(&str, u16) -> std::io::Result<Vec<std::net::SocketAddr>>,
+    blocked: &dyn Fn(&std::net::SocketAddr) -> bool,
+    is_direct: IsDirect,
+    trust: Trust,
+    timeout: std::time::Duration,
+    headers: &[(&str, &str)],
+) -> anyhow::Result<ureq::Response> {
+    let mut current = url.to_string();
+    for _ in 0..=MAX_REDIRECTS {
+        // E.NET1h (N1): parsed ONCE, the WHATWG way; every check below and the request itself use
+        // this canonical form, so what is judged is what is fetched.
+        let parsed = url::Url::parse(current.trim()).map_err(|_| anyhow::anyhow!("not a url that can be fetched"))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            anyhow::bail!("only http(s) urls are fetchable");
+        }
+        current = parsed.to_string();
+        // E.NET1g (L1): the OS's word is read ONCE per hop; the route is decided from it and the
+        // agent built on that decision, so it cannot change between the check and the connection.
+        let trust = trust();
+        let direct = is_direct(&current, trust.as_ref());
+        let mut builder = mind_net::builder().redirects(0).timeout(timeout);
+        // E.NET1b (the ninth pass): every hop resolves HERE or is refused -- also on the proxy path,
+        // where a name only the proxy could resolve (split DNS, rebinding) used to pass. E.NET1e: a
+        // name that does not resolve here goes on only through a proxy the OS vouches for, and
+        // (E.NET1g) only when no LAN rule could let it in by name; a direct hop always resolves and
+        // is pinned.
+        if let Some(addrs) = ssrf_resolve(&current, resolve, blocked, leaves_unresolved(&current, direct, trust.as_ref()))? {
+            if direct {
+                // Pinned: the connection goes to the addresses just checked, never a fresh lookup.
+                builder = builder.resolver(move |_: &str| Ok(addrs.clone()));
+            }
+        }
+        // E.NET1j: an address from outside, so through the OS's public-only door when it has one.
+        let agent = mind_net::route_outside(builder, direct, trust.as_ref());
+        let mut req = agent.get(&current);
+        for (k, v) in headers {
+            req = req.set(k, v);
+        }
+        let resp = req.call()?;
+        if (300..400).contains(&resp.status()) {
+            let location = resp.header("location").ok_or_else(|| anyhow::anyhow!("a redirect with no Location"))?;
+            current = redirect_target(&current, location).ok_or_else(|| anyhow::anyhow!("a redirect to nowhere"))?;
+            continue;
+        }
+        return Ok(resp);
+    }
+    anyhow::bail!("more than {MAX_REDIRECTS} redirects")
 }
 
 /// Tier-3 fetch: a LOCAL headless Chromium (Playwright + stealth) renders the page with a real browser
@@ -497,12 +621,12 @@ fn fetch_direct(url: &str) -> anyhow::Result<String> {
 /// proxy. A no-op (bails) when the helper script isn't present, so non-box builds are unaffected.
 /// `timeout` hard-kills a hung chromium; the script also bounds its own navigation.
 fn fetch_headless(url: &str) -> anyhow::Result<String> {
-    let script = std::env::var("YM_HEADLESS_SCRIPT")
+    let script = mind_net::person_var("YM_HEADLESS_SCRIPT")
         .unwrap_or_else(|_| "/opt/yantrik-mind/headless_fetch.js".to_string());
     if !std::path::Path::new(&script).exists() {
         anyhow::bail!("headless fetch not available");
     }
-    let browsers = std::env::var("PLAYWRIGHT_BROWSERS_PATH")
+    let browsers = mind_net::person_var("PLAYWRIGHT_BROWSERS_PATH")
         .unwrap_or_else(|_| "/opt/yantrik-mind/pw-browsers".to_string());
     let dir = std::path::Path::new(&script)
         .parent()
@@ -526,12 +650,12 @@ fn fetch_headless(url: &str) -> anyhow::Result<String> {
 /// block tier-3 (Amazon, Target render real product grids under headful where headless gets 0 chars).
 /// Slower + heavier, so it's only used deliberately (hostile retail), never in the default `fetch` ladder.
 fn fetch_headful(url: &str) -> anyhow::Result<String> {
-    let script = std::env::var("YM_HEADFUL_SCRIPT")
+    let script = mind_net::person_var("YM_HEADFUL_SCRIPT")
         .unwrap_or_else(|_| "/opt/yantrik-mind/headful_fetch.js".to_string());
     if !std::path::Path::new(&script).exists() {
         anyhow::bail!("headful fetch not available");
     }
-    let browsers = std::env::var("PLAYWRIGHT_BROWSERS_PATH")
+    let browsers = mind_net::person_var("PLAYWRIGHT_BROWSERS_PATH")
         .unwrap_or_else(|_| "/opt/yantrik-mind/pw-browsers".to_string());
     let dir = std::path::Path::new(&script)
         .parent()
@@ -618,8 +742,9 @@ impl Fetcher for HttpFetcher {
         let text = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
             // SSRF guard FIRST: never let an (injected) URL pull from the local/internal network
             // (this also gates what we'd hand to the reader proxy).
-            ssrf_check(&url)?;
-            let reader_ok = reader_allowed(&|k| std::env::var(k).ok());
+            // E.NET1j (L2): everything below fetches the form that was judged.
+            let url = ssrf_check(&url)?;
+            let reader_ok = reader_allowed(&|k| mind_net::person_var(k).ok());
             fetch_ladder(|| fetch_direct(&url), || fetch_headless(&url), reader_ok, || fetch_reader(&url))
         })
         .await??;
@@ -644,7 +769,8 @@ impl Fetcher for HttpFetcher {
         let u = url.to_string();
         let max = self.max_chars;
         let res = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
-            ssrf_check(&u)?;
+            // E.NET1j (L2): the form that was judged.
+            let u = ssrf_check(&u)?;
             // Headless FIRST — with self-consistent headers (real UA + Sec-CH-UA, no stale spoof) it now
             // clears Amazon/Target and is far lighter/faster than headful. Escalate to headful only if
             // headless comes back thin (a block page is short; a real product grid is thousands of chars).
@@ -713,6 +839,24 @@ pub fn first_url(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The OS's egress service keeps a twin of `deploy/private_ranges.json` (yantrik-os
+    /// crates/yantrik-egress, test `the_list_is_its_twins`) pinned to these same hashes of the compact
+    /// JSON arrays. Change one list and the other in the same breath, and pin the new hashes on both.
+    const TWIN_V4_SHA256: &str = "d9d605b737d44aee91f44b885949fd9e810124906b7b1933ef9141d456b5b8cc";
+    const TWIN_V6_SHA256: &str = "d65a0b3dc0bdc058a9eeccef63966f2645305fc0ddd7e28d86dabdea5046ee5a";
+
+    #[test]
+    fn the_private_ranges_are_their_os_twin() {
+        use sha2::{Digest, Sha256};
+        let list: serde_json::Value = serde_json::from_str(include_str!("../../../deploy/private_ranges.json")).unwrap();
+        let hash = |key: &str| {
+            let v: Vec<String> = serde_json::from_value(list[key].clone()).unwrap();
+            Sha256::digest(serde_json::to_string(&v).unwrap().as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        assert_eq!(hash("v4"), TWIN_V4_SHA256, "v4 drifted from the OS's twin (yantrik-egress ranges)");
+        assert_eq!(hash("v6"), TWIN_V6_SHA256, "v6 drifted from the OS's twin (yantrik-egress ranges)");
+    }
 
     #[test]
     fn first_url_extracts_and_trims() {
@@ -834,6 +978,310 @@ mod tests {
         assert_eq!(f.fetch("https://anything").await.unwrap(), "hello world");
     }
 
+    /// E.NET1: a local server answering ONE request with `reply`; the receiver says whether it was reached.
+    fn serve_once(reply: String) -> (u16, std::sync::mpsc::Receiver<()>) {
+        use std::io::{BufRead, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let _ = tx.send(());
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).map(|n| n > 2).unwrap_or(false) {
+                    line.clear();
+                }
+                let mut s = stream;
+                let _ = s.write_all(reply.as_bytes());
+            }
+        });
+        (port, rx)
+    }
+
+    fn page(text: &str) -> String {
+        let body = format!("<html><body><article><p>{text}</p></article></body></html>");
+        format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    }
+
+    fn redirect(to: &str) -> String {
+        format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+
+    /// E.NET1: every redirect hop is checked -- a public page that redirects inside never reaches it --
+    /// and a redirect to an allowed address is followed by hand.
+    #[test]
+    fn a_redirect_into_the_lan_is_refused_at_the_hop() {
+        let (inside, reached) = serve_once(page("the router's admin page"));
+        let (outside, _) = serve_once(redirect(&format!("http://127.0.0.1:{inside}/admin")));
+        let blocked = move |a: &std::net::SocketAddr| a.port() == inside;
+        let out = fetch_direct_with(&format!("http://127.0.0.1:{outside}/"), &system_resolve, &blocked, &|_: &str, _: Option<&mind_net::EgressTrust>| true, &|| trust_if(false));
+        assert!(out.as_ref().is_err_and(|e| e.to_string().contains("SSRF guard")), "{out:?}");
+        assert!(reached.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "the internal server was reached");
+        let text = "A long enough article body to read as the page's text. ".repeat(4);
+        let (fine, _) = serve_once(page(&text));
+        let (hop, _) = serve_once(redirect(&format!("/moved?to={fine}")));
+        // A relative Location resolves against the page that answered; here, to the same server's port,
+        // so point it at the allowed server with an absolute one too.
+        let _ = hop;
+        let (hop2, _) = serve_once(redirect(&format!("http://127.0.0.1:{fine}/article")));
+        let got = fetch_direct_with(&format!("http://127.0.0.1:{hop2}/"), &system_resolve, &|_: &std::net::SocketAddr| false, &|_: &str, _: Option<&mind_net::EgressTrust>| true, &|| trust_if(false)).unwrap();
+        assert!(got.contains("A long enough article body"), "{got}");
+    }
+
+    /// E.NET1: the connection goes to the address the check approved -- a name only the check's
+    /// resolver knows still connects, so no second lookup happens.
+    #[test]
+    fn the_connection_goes_to_the_checked_address() {
+        let (port, reached) = serve_once(page("pinned and reached"));
+        let resolve = move |host: &str, p: u16| -> std::io::Result<Vec<std::net::SocketAddr>> {
+            if host == "pinned.invalid" {
+                Ok(vec![std::net::SocketAddr::from(([127, 0, 0, 1], p))])
+            } else {
+                system_resolve(host, p)
+            }
+        };
+        let got = fetch_direct_with(&format!("http://pinned.invalid:{port}/"), &resolve, &|_: &std::net::SocketAddr| false, &|_: &str, _: Option<&mind_net::EgressTrust>| true, &|| trust_if(false));
+        assert!(got.as_ref().is_ok_and(|t| t.contains("pinned and reached")), "{got:?}");
+        assert!(reached.recv_timeout(std::time::Duration::from_secs(1)).is_ok());
+    }
+
+    /// E.NET1b (the ninth pass, its own addresses): an IPv4-mapped IPv6 address is judged by the
+    /// IPv4 it carries; NAT64, IPv4-compatible, CGNAT, multicast and reserved ranges are refused.
+    #[test]
+    fn mapped_nat64_cgnat_and_multicast_addresses_are_private() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        for s in [
+            "::ffff:127.0.0.1", "::ffff:192.168.4.7", "::ffff:7f00:1", "::7f00:1", "64:ff9b::c0a8:407",
+            "100.64.0.1", "100.127.255.254", "224.0.0.1", "239.255.255.250", "240.0.0.1", "255.255.255.255",
+            "0.1.2.3", "ff02::1", "fe80::1", "fd00::1", "::1", "::", "192.168.4.44", "10.1.2.3", "169.254.169.254",
+            "2002:c0a8:407::1", "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+        ] {
+            assert!(is_blocked_ip(ip(s)), "{s} should be refused");
+        }
+        for s in ["8.8.8.8", "93.184.216.34", "100.128.0.1", "::ffff:8.8.8.8", "2606:4700::1111", "172.32.0.1"] {
+            assert!(!is_blocked_ip(ip(s)), "{s} should be allowed");
+        }
+    }
+
+    /// A trust with no LAN rules (or none at all).
+    fn trust_if(trusted: bool) -> Option<mind_net::EgressTrust> {
+        trusted.then(|| mind_net::EgressTrust::with_lan_rules(Some(vec![])))
+    }
+
+    /// E.NET1g (M1): a name a LAN rule covers never goes on unresolved -- the proxy would let it into
+    /// the LAN by name -- and neither does any name when the OS could not list its LAN rules.
+    #[test]
+    fn a_lan_rule_name_is_refused_even_through_a_trusted_proxy() {
+        let unresolvable = |_: &str, _: u16| -> std::io::Result<Vec<std::net::SocketAddr>> { Err(std::io::Error::other("no DNS for the Mind")) };
+        let proxied = |_: &str, _: Option<&mind_net::EgressTrust>| false;
+        let lan = || Some(mind_net::EgressTrust::with_lan_rules(Some(vec![("gpu.example.ts.net".to_string(), vec![11434])])));
+        let out = fetch_direct_with("http://gpu.example.ts.net:11434/api/tags", &unresolvable, &|_: &std::net::SocketAddr| false, &proxied, &lan);
+        assert!(out.as_ref().is_err_and(|e| e.to_string().contains("couldn't resolve")), "a LAN rule's name went to the proxy: {out:?}");
+        assert!(ssrf_check_routed("http://gpu.example.ts.net:11434/", &unresolvable, &proxied, &lan).is_err(), "ssrf_check let a LAN name go");
+        let unlisted = || Some(mind_net::EgressTrust::with_lan_rules(None));
+        assert!(ssrf_check_routed("http://news.example.org/", &unresolvable, &proxied, &unlisted).is_err(), "with no LAN list, a name went on");
+        assert!(ssrf_check_routed("http://news.example.org/", &unresolvable, &proxied, &lan).is_ok(), "an ordinary name was refused");
+    }
+
+    /// E.NET1h (the review's N1): the forms a hand split read as another host are judged as ureq
+    /// fetches them -- refused against a LAN rule on the first hop and as a redirect, and the
+    /// backslash form refused even with no trust at all.
+    #[test]
+    fn a_url_is_judged_as_it_is_fetched() {
+        use std::io::{Read as _, Write as _};
+        const ODD: [&str; 4] = [
+            "http://gpu%2eexample.ts.net:11434/api/tags",
+            "http://gpu.example.ts.net:11434\\@news.example.org/",
+            "http://\u{ff47}\u{ff50}\u{ff55}.example.ts.net:11434/",
+            "http://gpu.example.ts.net\t:11434/",
+        ];
+        let asked = std::sync::Mutex::new(Vec::<String>::new());
+        // news.example.org is public; the LAN name does not resolve here (enforce mode).
+        let resolve = |h: &str, p: u16| -> std::io::Result<Vec<std::net::SocketAddr>> {
+            asked.lock().unwrap().push(h.to_string());
+            match h {
+                "news.example.org" => Ok(vec![std::net::SocketAddr::from(([93, 184, 216, 34], p))]),
+                "127.0.0.1" => Ok(vec![std::net::SocketAddr::from(([127, 0, 0, 1], p))]),
+                _ => Err(std::io::Error::other("no DNS for the Mind")),
+            }
+        };
+        let lan = || Some(mind_net::EgressTrust::with_lan_rules(Some(vec![("gpu.example.ts.net".to_string(), vec![11434])])));
+        let proxied = |_: &str, _: Option<&mind_net::EgressTrust>| false;
+        let refused = |out: &anyhow::Result<String>| out.as_ref().is_err_and(|e| e.to_string().contains("couldn't resolve"));
+        for odd in ODD {
+            let first = fetch_direct_with(odd, &resolve, &|_: &std::net::SocketAddr| false, &proxied, &lan);
+            assert!(refused(&first), "first hop {odd:?}: {first:?}");
+            assert!(ssrf_check_routed(odd, &resolve, &proxied, &lan).is_err(), "ssrf_check let {odd:?} through");
+        }
+        assert!(!asked.lock().unwrap().iter().any(|h| h == "news.example.org"), "a host ureq would not fetch was the one judged");
+        // A url that does not parse is refused before anything else.
+        let garbled = fetch_direct_with("http://exa mple.org/", &resolve, &|_: &std::net::SocketAddr| false, &proxied, &lan);
+        assert!(garbled.is_err_and(|e| e.to_string().contains("not a url that can be fetched")), "an unparseable url was fetched");
+        // The backslash form with NO trust: judged as the LAN name, which does not resolve here.
+        let untrusted = fetch_direct_with(ODD[1], &resolve, &|_: &std::net::SocketAddr| false, &proxied, &|| None);
+        assert!(refused(&untrusted), "untrusted backslash form: {untrusted:?}");
+        // As a redirect from a page the fetch may read (127.0.0.1 here, allowed for the test).
+        for odd in ODD {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = server.local_addr().unwrap().port();
+            let loc = odd.to_string();
+            std::thread::spawn(move || {
+                if let Some(Ok(mut s)) = server.incoming().next() {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(format!("HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes());
+                }
+            });
+            let direct_for_loopback = |u: &str, _: Option<&mind_net::EgressTrust>| u.starts_with("http://127.0.0.1");
+            let out = fetch_direct_with(&format!("http://127.0.0.1:{port}/start"), &resolve, &|_: &std::net::SocketAddr| false, &direct_for_loopback, &lan);
+            // (ureq drops a Location header that is not ASCII -- also a refusal before any request.)
+            let no_location = out.as_ref().is_err_and(|e| e.to_string().contains("a redirect with no Location"));
+            assert!(refused(&out) || no_location, "redirect to {odd:?}: {out:?}");
+        }
+    }
+
+    /// E.NET1j: a fetch of an address from outside reaches the OS's public door.
+    #[test]
+    fn the_fetch_goes_out_through_the_public_door() {
+        use std::io::{BufRead, Write};
+        let door = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = door.local_addr().unwrap().port();
+        door.set_nonblocking(true).unwrap();
+        // A door that waits at most 5 s: a request that goes elsewhere fails the test, never hangs it.
+        let seen = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                match door.accept() {
+                    Ok((s, _)) => {
+                        s.set_nonblocking(false).unwrap();
+                        let mut line = String::new();
+                        std::io::BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
+                        let mut s = s;
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n<p>public</p>");
+                        return line;
+                    }
+                    Err(_) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(20)),
+                    Err(_) => return String::new(),
+                }
+            }
+        });
+        let public = |_: &str, p: u16| -> std::io::Result<Vec<std::net::SocketAddr>> { Ok(vec![std::net::SocketAddr::from(([93, 184, 216, 34], p))]) };
+        let trust = move || Some(mind_net::EgressTrust::with_lan_rules(Some(vec![])).with_public_door(Some(format!("http://127.0.0.1:{port}"))));
+        let out = fetch_direct_with("http://news.example.org/a", &public, &|_: &std::net::SocketAddr| false, &|_: &str, _: Option<&mind_net::EgressTrust>| false, &trust);
+        assert_eq!(seen.join().unwrap().trim_end(), "GET http://news.example.org/a HTTP/1.1", "the fetch missed the public door");
+        assert!(out.is_ok(), "{out:?}");
+    }
+
+    /// E.NET1g (L1): the OS's word is read once per hop -- the route cannot be decided from one read
+    /// and built from another.
+    #[test]
+    fn the_trust_is_read_once_per_hop() {
+        use std::io::{Read as _, Write as _};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for (i, stream) in server.incoming().take(2).enumerate() {
+                let mut s = stream.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let reply = if i == 0 {
+                    format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/two\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n<p>arrived</p>".to_string()
+                };
+                let _ = s.write_all(reply.as_bytes());
+            }
+        });
+        let reads = std::cell::Cell::new(0);
+        let counted = || {
+            reads.set(reads.get() + 1);
+            None
+        };
+        let out = fetch_direct_with(&format!("http://127.0.0.1:{port}/one"), &system_resolve, &|_: &std::net::SocketAddr| false, &|_: &str, _: Option<&mind_net::EgressTrust>| true, &counted);
+        assert!(out.is_ok(), "{out:?}");
+        assert_eq!(reads.get(), 2, "two hops, so two reads of the OS's word -- one each");
+    }
+
+    /// E.NET1g (residual a): the production lines hand the checks the OS's real word.
+    #[test]
+    fn the_checks_are_wired_to_the_os_signal() {
+        // Each line appears twice: where it runs, and here in this list.
+        let src = include_str!("lib.rs");
+        for line in [
+            "ssrf_check_routed(url, &system_resolve, &mind_net::is_direct_under, &mind_net::egress_trust)",
+            "fetch_direct_with(url, &system_resolve, &|a| is_blocked_ip(a.ip()), &mind_net::is_direct_under, &mind_net::egress_trust)",
+            "get_checked_with(url, &system_resolve, &|a| is_blocked_ip(a.ip()), &mind_net::is_direct_under, &mind_net::egress_trust, timeout, headers)",
+            // E.NET1j: the hop goes out through the public door when there is one.
+            "let agent = mind_net::route_outside(builder, direct, trust.as_ref());",
+            // E.NET1j (L2): the fetch tool, fetch_rendered and the screenshot fetch the judged form.
+            "let url = ssrf_check(&url)?;",
+            "let u = ssrf_check(&u)?;",
+            "let url = ssrf_check(&url).ok()?;",
+            // E.NET1g (L2): the image fetch takes the checked GET.
+            "get_checked(&url, std::time::Duration::from_secs(30), &[])",
+        ] {
+            assert_eq!(src.matches(line).count(), 2, "not wired to the OS signal: {line}");
+        }
+        // E.NET1g (L2): the paper reader's two GETs of an outside address are the checked GET.
+        let paper = include_str!("paper.rs").split("#[cfg(test)]").next().unwrap_or("");
+        assert_eq!(paper.matches("crate::get_checked(").count(), 2, "a paper GET is not checked");
+        assert!(!paper.contains("mind_net::get(&fetch_url)") && !paper.contains("mind_net::get(&abs_url)"), "a paper GET goes around the check");
+    }
+
+    /// E.NET1e: a name that does not resolve here goes on only through a proxy the OS vouches for, and
+    /// only on the proxied path; a name that DOES resolve here is checked as always -- also there.
+    #[test]
+    fn only_an_unresolvable_name_is_left_to_a_trusted_proxy() {
+        let unresolvable = |_: &str, _: u16| -> std::io::Result<Vec<std::net::SocketAddr>> { Err(std::io::Error::other("no DNS for the Mind")) };
+        let refused = |e: &anyhow::Error| e.to_string().contains("couldn't resolve");
+        // (direct, trusted) -> refused here?
+        for (direct, trusted, refused_here) in [(false, true, false), (true, true, true), (false, false, true)] {
+            let out = fetch_direct_with("http://news.invalid/a", &unresolvable, &|_: &std::net::SocketAddr| false, &|_: &str, _: Option<&mind_net::EgressTrust>| direct, &|| trust_if(trusted));
+            assert_eq!(out.as_ref().is_err_and(refused), refused_here, "direct={direct} trusted={trusted}: {out:?}");
+        }
+        // A name that resolves here (localhost, a hosts-file entry) and a literal are judged here even
+        // through a trusted proxy.
+        let to_loopback = |_: &str, port: u16| -> std::io::Result<Vec<std::net::SocketAddr>> { Ok(vec![std::net::SocketAddr::from(([127, 0, 0, 1], port))]) };
+        for url in ["http://localhost:7440/", "http://memory.lan/"] {
+            let out = fetch_direct_with(url, &to_loopback, &|a| is_blocked_ip(a.ip()), &|_: &str, _: Option<&mind_net::EgressTrust>| false, &|| trust_if(true));
+            assert!(out.as_ref().is_err_and(|e| e.to_string().contains("SSRF guard")), "{url} went to the proxy unchecked: {out:?}");
+        }
+        for url in ["http://192.168.4.1/admin", "http://[::ffff:127.0.0.1]:7440/"] {
+            let out = fetch_direct_with(url, &system_resolve, &|a| is_blocked_ip(a.ip()), &|_: &str, _: Option<&mind_net::EgressTrust>| false, &|| trust_if(true));
+            assert!(out.as_ref().is_err_and(|e| e.to_string().contains("SSRF guard")), "{url} went to the proxy unchecked: {out:?}");
+        }
+        // The fetch tool's own first check (and the media pipeline's) follows the same rule.
+        for (direct, trusted, refused_here) in [(false, true, false), (true, true, true), (false, false, true)] {
+            let out = ssrf_check_routed("http://news.invalid/", &unresolvable, &|_: &str, _: Option<&mind_net::EgressTrust>| direct, &|| trust_if(trusted));
+            assert_eq!(out.is_err(), refused_here, "ssrf_check direct={direct} trusted={trusted}");
+        }
+        assert!(ssrf_check_routed("http://localhost/", &to_loopback, &|_: &str, _: Option<&mind_net::EgressTrust>| false, &|| trust_if(true)).is_err(), "ssrf_check let localhost through");
+    }
+
+    /// E.NET1b: through the egress proxy too, a host that does not resolve here is refused -- a name
+    /// only the proxy knows (split DNS, rebinding) used to go straight through.
+    #[test]
+    fn an_unresolvable_host_is_refused_on_the_proxy_path_too() {
+        let unresolvable = |_: &str, _: u16| -> std::io::Result<Vec<std::net::SocketAddr>> { Err(std::io::Error::other("no such host")) };
+        for direct in [true, false] {
+            let out = fetch_direct_with("http://homeassistant.lan:8123/", &unresolvable, &|_: &std::net::SocketAddr| false, &|_: &str, _: Option<&mind_net::EgressTrust>| direct, &|| trust_if(false));
+            assert!(out.as_ref().is_err_and(|e| e.to_string().contains("couldn't resolve")), "direct={direct}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn redirect_targets_and_ports_resolve_as_a_browser_would() {
+        assert_eq!(redirect_target("https://a.example/x/y?q=1", "/z").as_deref(), Some("https://a.example/z"));
+        assert_eq!(redirect_target("https://a.example/x/y", "z").as_deref(), Some("https://a.example/x/z"));
+        assert_eq!(redirect_target("https://a.example/x", "//b.example/w").as_deref(), Some("https://b.example/w"));
+        assert_eq!(redirect_target("https://a.example/x", "HTTP://c.example/").as_deref(), Some("http://c.example/"), "canonical, as ureq reads it");
+        assert_eq!(port_of("https://a.example/x"), 443);
+        assert_eq!(port_of("http://a.example/x"), 80);
+        assert_eq!(port_of("http://u@a.example:8123/x"), 8123);
+        assert_eq!(port_of("http://[::1]:9000/"), 9000);
+    }
+
     #[test]
     fn host_of_handles_userinfo_ports_and_ipv6() {
         assert_eq!(
@@ -913,8 +1361,8 @@ impl VisionClient {
             // E.URL2: no compiled default names a box. Absent means not configured — say so.
             // base = ollama root (a trailing /v1 is stripped) — native calls hit /api/chat.
             let Some(base) = vision_ollama_base(
-                std::env::var("YM_OLLAMA_LOCAL_URL").ok().as_deref(),
-                std::env::var("YM_LOCAL_OLLAMA_URL").ok().as_deref(),
+                mind_net::person_var("YM_OLLAMA_LOCAL_URL").ok().as_deref(),
+                mind_net::person_var("YM_LOCAL_OLLAMA_URL").ok().as_deref(),
             ) else {
                 eprintln!("[vision] no local Ollama configured — set YM_OLLAMA_LOCAL_URL (or YM_LOCAL_OLLAMA_URL); vision is off");
                 return None;
@@ -1025,11 +1473,9 @@ pub async fn fetch_image_bytes(url: &str) -> Option<Vec<u8>> {
     let url = url.to_string();
     tokio::task::spawn_blocking(move || -> Option<Vec<u8>> {
         use std::io::Read;
-        ssrf_check(&url).ok()?;
+        // E.NET1g (L2): every redirect checked too, not only the first address.
         let mut buf = Vec::new();
-        mind_net::get(&url)
-            .timeout(std::time::Duration::from_secs(30))
-            .call()
+        get_checked(&url, std::time::Duration::from_secs(30), &[])
             .ok()?
             .into_reader()
             .take(8_000_000)
@@ -1050,8 +1496,9 @@ pub async fn fetch_image_bytes(url: &str) -> Option<Vec<u8>> {
 pub async fn screenshot_page(url: &str) -> Option<Vec<u8>> {
     let url = url.to_string();
     tokio::task::spawn_blocking(move || -> Option<Vec<u8>> {
-        ssrf_check(&url).ok()?;
-        let script = std::env::var("YM_SNAP_SCRIPT")
+        // E.NET1j (L2): the form that was judged.
+        let url = ssrf_check(&url).ok()?;
+        let script = mind_net::person_var("YM_SNAP_SCRIPT")
             .unwrap_or_else(|_| "/opt/yantrik-mind/snap_page.js".into());
         let dir = std::path::Path::new(&script).parent()?.to_path_buf();
         let out = std::env::temp_dir().join(format!(
@@ -2303,7 +2750,7 @@ pub struct DetectedFace {
 
 impl FaceEngine {
     pub fn from_env() -> Option<FaceEngine> {
-        let url = std::env::var("YM_FACE_ML_URL")
+        let url = mind_net::person_var("YM_FACE_ML_URL")
             .ok()
             .filter(|u| !u.trim().is_empty())?;
         Some(FaceEngine {

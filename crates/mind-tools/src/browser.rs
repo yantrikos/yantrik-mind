@@ -160,15 +160,20 @@ pub struct BrowserSession {
 impl BrowserSession {
     /// Start the driver. `headful` renders on a real display (needed where headless is fingerprinted).
     pub fn start(headful: bool, profile: Option<&str>) -> anyhow::Result<BrowserSession> {
-        let script = std::env::var("YM_BROWSER_AGENT")
+        let script = mind_net::person_var("YM_BROWSER_AGENT")
             .unwrap_or_else(|_| "/opt/yantrik-mind/browser_agent.js".into());
+        Self::start_with(&script, headful, profile)
+    }
+
+    fn start_with(script: &str, headful: bool, profile: Option<&str>) -> anyhow::Result<BrowserSession> {
+        let script = script.to_string();
         if !std::path::Path::new(&script).exists() {
             anyhow::bail!("the browser driver is not installed at {script}");
         }
         let dir = std::path::Path::new(&script)
             .parent()
             .map_or_else(|| ".".into(), |p| p.to_path_buf());
-        let browsers = std::env::var("PLAYWRIGHT_BROWSERS_PATH")
+        let browsers = mind_net::person_var("PLAYWRIGHT_BROWSERS_PATH")
             .unwrap_or_else(|_| "/opt/yantrik-mind/pw-browsers".into());
         let mut cmd = Command::new("node");
         cmd.arg(&script);
@@ -356,12 +361,11 @@ mod tests {
 
     #[test]
     fn a_missing_driver_is_an_honest_error() {
-        std::env::set_var("YM_BROWSER_AGENT", "/nonexistent/browser_agent.js");
-        let e = match BrowserSession::start(false, None) {
+        // E.NET1g: the driver's path is the person's (never the env), so the test names it directly.
+        let e = match BrowserSession::start_with("/nonexistent/browser_agent.js", false, None) {
             Ok(_) => panic!("a missing driver must not yield a session"),
             Err(e) => e.to_string(),
         };
         assert!(e.contains("not installed"), "{e}");
-        std::env::remove_var("YM_BROWSER_AGENT");
     }
 }

@@ -998,6 +998,15 @@ pub trait MemoryFacade: Send + Sync {
     async fn hydrate_working_set(&self, focus: &str, ctx: &AccessContext) -> Result<WorkingSet>;
     /// Consolidate aging turns into typed memory (provenance-preserving). Returns #created.
     async fn consolidate(&self) -> Result<usize>;
+    /// E.MEM3: collapse near-duplicate hypotheses into one claim each, with no weight transfer.
+    /// Returns how many were merged. A store without hypotheses merges none.
+    async fn consolidate_hypotheses(&self) -> Result<usize> {
+        Ok(0)
+    }
+    /// E.MEM3: does a hypothesis on the same subject as `text` already exist?
+    async fn hypothesis_held(&self, _text: &str) -> Result<bool> {
+        Ok(false)
+    }
     /// Privacy: forget a memory by id.
     async fn forget(&self, id: &str) -> Result<bool>;
     /// Forget WITH the reason on the tombstone — the lifecycle-honest path.
@@ -1020,6 +1029,12 @@ pub trait MemoryFacade: Send + Sync {
 
     async fn forget_with_reason(&self, id: &str, _reason: &str) -> Result<bool> {
         self.forget(id).await
+    }
+    /// E.ERASE1: erase `needle` from every copy this memory holds, or (`apply` false) count where
+    /// it lives without changing anything. The report's `remaining_*` fields are an after-count.
+    /// A memory that cannot erase says so -- it never pretends to have forgotten.
+    async fn erase_literal(&self, _needle: &str, _apply: bool) -> Result<crate::erase_text::EraseReport> {
+        Err(crate::error::MindError::Memory("this memory cannot erase".into()))
     }
     /// Every tombstone on record: (proposition, reason, ts_ms). The audit
     /// story for deletions — readable after the fact, unlike the row it marks.
@@ -1233,6 +1248,15 @@ pub trait MemoryFacade: Send + Sync {
         &self,
         after_id: i64,
         limit: usize,
+    ) -> Result<Vec<(i64, String, String)>>;
+    /// E.NET1i: [`messages_since`](Self::messages_since), only the rows `viewer` may see -- its own
+    /// scope and shared ones. OPERATOR-INTERNAL like it. E.NET1j (L1): no default -- every store must
+    /// filter by scope itself, so none can hand one person's rows to another's summary by omission.
+    async fn messages_since_visible(
+        &self,
+        after_id: i64,
+        limit: usize,
+        viewer: &Scope,
     ) -> Result<Vec<(i64, String, String)>>;
     /// Exact, read-only consolidation backlog at `cursor_id`, including per-scope starvation age.
     /// The default explicitly says its substrate is unspecified rather than borrowing statistics

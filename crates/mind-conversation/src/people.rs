@@ -975,39 +975,48 @@ impl super::ConversationEngine {
         &self,
         within_days: i64,
     ) -> Vec<(String, String, i64, String)> {
+        let today = local_now().date_naive();
+        let mut out: Vec<_> = self
+            .people_dates_between(today, today + chrono::Duration::days(within_days))
+            .await
+            .into_iter()
+            .map(|(name, label, date, mmdd)| (name, label, (date - today).num_days(), mmdd))
+            .collect();
+        out.sort_by_key(|(_, _, d, _)| *d);
+        out
+    }
+
+    /// #60: everyone's key dates that fall on a day of `from..=to`, past days included: a birthday
+    /// on Monday is in "this week" on Saturday. Returns (name, label, date, mmdd), soonest first.
+    /// `upcoming_people_dates` is this from today forward -- one source, a range.
+    pub async fn people_dates_between(
+        &self,
+        from: chrono::NaiveDate,
+        to: chrono::NaiveDate,
+    ) -> Vec<(String, String, chrono::NaiveDate, String)> {
+        use chrono::Datelike;
         let store = self.load_people_profiles().await;
-        let today = local_now();
         let mut out = Vec::new();
         for p in &store {
-            let name = p
-                .get("name")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string();
-            for d in p
-                .get("dates")
-                .and_then(|x| x.as_array())
-                .cloned()
-                .unwrap_or_default()
-            {
-                let label = d
-                    .get("label")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("date")
-                    .to_string();
-                let mmdd = d
-                    .get("mmdd")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if let Some(days) = days_until_mmdd(&mmdd, &today) {
-                    if days <= within_days {
-                        out.push((name.clone(), label, days, mmdd));
+            let name = p.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            for d in p.get("dates").and_then(|x| x.as_array()).cloned().unwrap_or_default() {
+                let label = d.get("label").and_then(|x| x.as_str()).unwrap_or("date").to_string();
+                let mmdd = d.get("mmdd").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let mut parts = mmdd.split('-');
+                let (Some(m), Some(day)) = (
+                    parts.next().and_then(|v| v.trim().parse::<u32>().ok()),
+                    parts.next().and_then(|v| v.trim().parse::<u32>().ok()),
+                ) else {
+                    continue;
+                };
+                for year in from.year()..=to.year() {
+                    if let Some(date) = chrono::NaiveDate::from_ymd_opt(year, m, day).filter(|t| *t >= from && *t <= to) {
+                        out.push((name.clone(), label.clone(), date, mmdd.clone()));
                     }
                 }
             }
         }
-        out.sort_by_key(|(_, _, d, _)| *d);
+        out.sort_by_key(|(_, _, date, _)| *date);
         out
     }
 

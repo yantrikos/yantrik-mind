@@ -19,9 +19,11 @@ use std::collections::HashSet;
 pub(crate) const CORE_HEAD: &str = "CORE TOOLS (always available; use ONE per step):\n\
 - recall {query}: search your typed memory\n\
 - remember {text}: store a durable fact about the user/world (do this when they tell you something lasting)\n\
-- add_reminder {text, when}: mark a date/commitment for the future (a birthday, a deadline) so you ping them when due — 'when' like tomorrow / next week / in 3 days / July 23\n\
+- add_reminder {text, when}: set a reminder the person asked for — 'when' like tomorrow / next week / in 3 days / December 3 / 2026-12-03\n\
 - drop_reminder {words}: when they say to drop/cancel/stop tracking something, CLOSE it for real — this clears matching reminders, threads, watches, and planned items everywhere. Never just SAY something is dropped: call this, then report what it closed\n\
+- forget {what}: when they ask you to FORGET or DELETE something they told you (a code, a password, a private fact), ERASE that exact text from everywhere in your memory — it asks them to confirm first. 'what' is the secret ITSELF (the code, the password, the exact words), never a sentence about it; recall first if you need it. Never say something is forgotten unless this tool erased it\n\
 - now {}: the current date and time\n\
+- upcoming {days} or {period}: what's coming up in the next N days (default 7) -- calendar entries, people's key dates and open reminders, the full list. For 'this week', 'next week', 'last week', 'this weekend' or 'today' pass period (Monday to Sunday, past days included) -- never days, which only looks forward\n\
 - myself {}: your LIVE setup — providers, model lanes, keys present, mounted packs. ANY question about your own configuration is answered from THIS, never from memory: your memories about your own code are history, not state\n\
 MOST-RELEVANT TOOLS for this message (native — prefer these; do NOT build a skill for a task they cover):";
 
@@ -205,7 +207,7 @@ pub(crate) fn gate_catalog(user_text: &str, gated_lines: &str) -> (String, Strin
         String::new()
     } else {
         format!(
-            "OTHER TOOLS (abbreviated to names only, but ALL callable directly by name with JSON args — nothing here is missing; discover_tools {{query}} shows how one works): {}",
+            "OTHER TOOLS (abbreviated to names only, but ALL callable directly by name with JSON args — nothing here is missing; call one by name and its full schema comes with your next step, or discover_tools {{query}} shows how it works): {}",
             tail.join(", ")
         )
     };
@@ -375,8 +377,15 @@ fn core_meta_schemas() -> Vec<Value> {
         arg_schema("remember", "store a durable fact about the user or the world", &[("text", true)]),
         arg_schema(
             "add_reminder",
-            "mark a date/commitment (birthday, deadline) so you follow up when it's due",
+            // E.SPINE1: E.REM1 changed the prose line and missed this one, the description a
+            // native tool-calling model reads.
+            "set a reminder the person asked for -- 'when' like tomorrow / in 3 days / December 3 / 2026-12-03",
             &[("text", true), ("when", true)],
+        ),
+        arg_schema(
+            "upcoming",
+            "what's coming up in the next N days (default 7): calendar entries, people's key dates and the open reminders -- the full list. For a calendar period -- period: this week / next week / last week / this weekend / today -- pass period instead of days: it covers Monday to Sunday, past days included, and names the dates",
+            &[("days", false), ("period", false)],
         ),
         arg_schema(
             "draft_email",
@@ -397,6 +406,11 @@ fn core_meta_schemas() -> Vec<Value> {
             "watch",
             "WATCH or LISTEN to a video/audio URL (YouTube, podcast, stream): reads published captions, hears it with the local speech model, and looks at sampled frames with the local vision model. Use this for ANY media link — never say you cannot watch video without calling it first",
             &[("url", true), ("question", false)],
+        ),
+        arg_schema(
+            "forget",
+            "when they ask you to FORGET or DELETE something they told you (a code, a password, a private fact): ERASE that exact text from everywhere in your memory. It asks them to confirm first. 'what' is the secret ITSELF (the code, the password, the exact words), never a sentence about it -- recall first if you need it. Never say something is forgotten unless this tool erased it",
+            &[("what", true)],
         ),
         arg_schema(
             "drop_reminder",
@@ -433,6 +447,9 @@ fn core_meta_schemas() -> Vec<Value> {
 /// prose-and-fallback-only (kept lightweight — a tail tool is reached via discover_tools + the
 /// retained free-text path). Deduped by function name (first wins).
 pub(crate) fn tool_schemas(user_text: &str, gated_src: &str) -> Vec<Value> {
+    if is_desktop_catalog(gated_src) {
+        return lean_tool_schemas(user_text, gated_src);
+    }
     let (detailed, _tail) = gate_catalog(user_text, gated_src);
     let mut out = core_meta_schemas();
     for line in detailed.lines() {
@@ -444,6 +461,72 @@ pub(crate) fn tool_schemas(user_text: &str, gated_src: &str) -> Vec<Value> {
         !name.is_empty() && seen.insert(name)
     });
     out
+}
+
+/// The tools whose schemas are ALWAYS sent when a desktop is attached: the desktop's own three
+/// (`os_act` does the thing, `os_describe` says how an app is driven, `os_apps` lists them) plus
+/// `recall`, `remember` and `discover_tools`. Chosen from use: on the desktop every turn is a
+/// request to do something on the machine (the first three), and the two memory tools are the
+/// only others that fire on turns that never mention a tool by topic ("remember I prefer…",
+/// "what did I say about…"). `discover_tools` is the way to an unlisted tool. Everything else
+/// is sent only when this message scores against it, or after the model asks for it by name.
+pub(crate) const LEAN_CORE: &[&str] = &["recall", "remember", "discover_tools"];
+const LEAN_DESKTOP: &[&str] = &["os_act", "os_describe", "os_apps"];
+
+/// The last path segment of a (possibly `mcp.server.`-prefixed) tool name.
+fn base_name(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+/// Is the desktop attached, i.e. does the catalogue offer `os_act`?
+pub(crate) fn is_desktop_catalog(gated_src: &str) -> bool {
+    gated_src
+        .lines()
+        .filter_map(tool_name_of_line)
+        .any(|n| base_name(n) == "os_act")
+}
+
+fn schema_name(s: &Value) -> &str {
+    s["function"]["name"].as_str().unwrap_or("")
+}
+
+/// Desktop turns: the always-on core plus only the schemas this message scores against.
+fn lean_tool_schemas(user_text: &str, gated_src: &str) -> Vec<Value> {
+    let q = tokenize(user_text);
+    let mut candidates = core_meta_schemas();
+    for line in gated_src.lines() {
+        candidates.extend(line_schemas(line));
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    candidates.retain(|s| !schema_name(s).is_empty() && seen.insert(schema_name(s).to_string()));
+    let always = |n: &str| LEAN_CORE.contains(&n) || LEAN_DESKTOP.contains(&base_name(n));
+    let mut core: Vec<Value> = Vec::new();
+    let mut scored: Vec<(usize, Value)> = Vec::new();
+    for s in candidates {
+        let name = schema_name(&s).to_string();
+        if always(&name) {
+            core.push(s);
+            continue;
+        }
+        let desc = s["function"]["description"].as_str().unwrap_or("");
+        let sc = score(&q, &format!("{name} {desc}"), &name);
+        // One shared word ("open", "app") is noise on a desktop turn; two words, or the name, is a match.
+        if sc >= 2 {
+            scored.push((sc, s));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    core.extend(scored.into_iter().take(TOP_K).map(|(_, s)| s));
+    core
+}
+
+/// The schema of ONE tool by name, from the core set or the catalogue: how a tool outside the
+/// gated set is brought in at the next step once the model has asked for it.
+pub(crate) fn schema_for(name: &str, gated_src: &str) -> Option<Value> {
+    core_meta_schemas()
+        .into_iter()
+        .chain(gated_src.lines().flat_map(line_schemas))
+        .find(|s| schema_name(s) == name)
 }
 
 /// Replace prose-derived MCP parameter guesses with the exact bounded schema discovered from the
@@ -836,6 +919,13 @@ pub(crate) fn compact_recent(msgs: &[(String, String)]) -> String {
             // The user's own words are never abridged: they are the smallest slice and the most
             // load-bearing one.
             if role != "assistant" {
+                // E.PROMPT4 (561: ten copies of one 795-char Director brief, re-sent every step): an
+                // exact repeat of a LATER message says no word that one lacks -- said once, and that
+                // they repeated it.
+                let repeated = msgs[i + 1..].iter().any(|(r, t)| r == role && t.trim() == text.trim());
+                if repeated {
+                    return format!("{role}: (the same message as their later one, below)");
+                }
                 return format!("{role}: {text}");
             }
             let keep = if Some(i) == last_assistant {
@@ -1401,8 +1491,11 @@ mod tests {
             // price of that, and it is a bound on the always-present set rather than a licence for
             // the gate to leak.
             assert!(schemas.len() >= 7, "core+meta always present");
+            // 32 -> 33 (E.SPINE1): `upcoming` is always present so that "what's coming up" can be
+            // retrieved on demand instead of injected into every prompt. One permanent slot in
+            // exchange for an ambient block that changed every turn and invited tie-ins.
             assert!(
-                schemas.len() <= 32,
+                schemas.len() <= 33,
                 "schema set is gated, not the full catalog ({} tools)",
                 schemas.len()
             );
@@ -1559,6 +1652,25 @@ mod compaction_tests {
         assert!(!out.contains("elided"), "nothing of the user's is elided");
     }
 
+    /// E.PROMPT4 (561: ten copies of one 795-char Director brief): an exact repeat is said once --
+    /// the latest copy whole, the earlier ones one line each; anything different stays whole.
+    #[test]
+    fn a_repeated_identical_request_is_said_once() {
+        let brief = "Please keep going on Tumble. Build the next step of the game and show it.".to_string();
+        let u = |t: &str| ("user".to_string(), t.to_string());
+        let a = |t: &str| ("assistant".to_string(), t.to_string());
+        let msgs = vec![u(&brief), a("Step 1 done."), u(&brief), a("Step 2 done."), u(&format!(" {brief} "))];
+        let out = compact_recent(&msgs);
+        assert_eq!(out.matches(brief.as_str()).count(), 1, "{out}");
+        assert_eq!(out.matches("(the same message as their later one, below)").count(), 2, "{out}");
+        assert!(out.trim_end().ends_with(&format!("user:  {brief} ").trim_end().to_string()), "the latest copy is whole: {out}");
+        let changed = vec![u(&brief), a("ok"), u(&brief.replace("next", "last"))];
+        let out2 = compact_recent(&changed);
+        assert!(out2.contains(brief.as_str()) && out2.contains("the last step"), "a changed repeat collapsed: {out2}");
+        let prefix = vec![u("Please keep going"), a("ok"), u(&brief)];
+        assert!(compact_recent(&prefix).contains("user: Please keep going\n"), "a prefix is not a repeat");
+    }
+
     #[test]
     fn old_assistant_replies_shrink_but_the_latest_keeps_more() {
         let msgs = vec![m("assistant", 6253), m("user", 50), m("assistant", 6253)];
@@ -1707,5 +1819,44 @@ mod alias_tests {
             .collect();
         let (detailed, _tail) = gate_catalog("hello", &src);
         assert_eq!(detailed.lines().count(), LOCAL_PINNED_MAX, "{detailed}");
+    }
+
+    // ── LEAN1: a desktop turn sends only the gated schemas ──
+    fn desktop_catalog() -> String {
+        format!(
+            "{}\n- mcp.yantrik-os.os_act {{app, action, args?}}: do one thing in an app on this computer [on this computer]\n- mcp.yantrik-os.os_describe {{app}}: what an app can do [on this computer]\n- mcp.yantrik-os.os_apps {{}}: the apps on this computer [on this computer]",
+            crate::plugins::PluginRegistry::builtin().enabled_catalog()
+        )
+    }
+
+    #[test]
+    fn a_simple_desktop_request_gets_the_core_and_nothing_else() {
+        let src = desktop_catalog();
+        let schemas = tool_schemas("Open the Notes app", &src);
+        let names: Vec<&str> = schemas.iter().map(|s| s["function"]["name"].as_str().unwrap()).collect();
+        for core in ["mcp.yantrik-os.os_act", "mcp.yantrik-os.os_describe", "mcp.yantrik-os.os_apps", "recall", "remember"] {
+            assert!(names.contains(&core), "{core} missing from {names:?}");
+        }
+        assert!(names.len() <= 10, "{names:?}");
+        let bytes = serde_json::to_string(&schemas).unwrap().len();
+        let before = serde_json::to_string(&tool_schemas("Open the Notes app", &crate::plugins::PluginRegistry::builtin().enabled_catalog())).unwrap().len();
+        println!("lean schemas {bytes} B ({} tools) vs ungated {before} B", names.len());
+        assert!(bytes < before / 2, "{bytes} vs {before}");
+    }
+
+    #[test]
+    fn a_gated_out_tool_is_one_lookup_away() {
+        let src = desktop_catalog();
+        let names: Vec<String> = tool_schemas("Open the Notes app", &src).iter().map(|s| s["function"]["name"].as_str().unwrap().to_string()).collect();
+        assert!(!names.iter().any(|n| n == "family"), "{names:?}");
+        assert!(schema_for("family", &src).is_some());
+        assert!(schema_for("add_reminder", &src).is_some());
+        assert!(schema_for("no_such_tool", &src).is_none());
+    }
+
+    #[test]
+    fn a_relevant_tool_still_gets_its_schema_on_the_desktop() {
+        let names: Vec<String> = tool_schemas("what's the weather in pune?", &desktop_catalog()).iter().map(|s| s["function"]["name"].as_str().unwrap().to_string()).collect();
+        assert!(names.iter().any(|n| n == "weather"), "{names:?}");
     }
 }

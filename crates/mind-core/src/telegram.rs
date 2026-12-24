@@ -1431,7 +1431,7 @@ fn spawn_ha_event_listener(conv: Arc<ConversationEngine>, rt: tokio::runtime::Ha
     {
         return;
     }
-    let (Ok(url), Ok(token)) = (std::env::var("YM_HA_URL"), std::env::var("YM_HA_TOKEN")) else {
+    let (Ok(url), Ok(token)) = (mind_net::person_var("YM_HA_URL"), std::env::var("YM_HA_TOKEN")) else {
         return;
     };
     if url.trim().is_empty() || token.trim().is_empty() {
@@ -2010,6 +2010,8 @@ pub async fn run(token: String, mem: MemoryHandle, conv: ConversationEngine) -> 
         .unwrap_or(true)
     {
         tokio::spawn(reminder_loop(api.clone(), mem.clone(), active_chat.clone()));
+        // E.REM1d: this host pings due reminders, so the tool may promise it.
+        conv.set_unprompted_delivery(true);
     }
 
     let mut offset = load_offset();

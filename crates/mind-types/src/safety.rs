@@ -174,7 +174,9 @@ const TOKEN_SHAPES: &[TokenShape] = &[
 ];
 
 /// Words that make a nearby number an identity number rather than a quantity.
-const CARD_CONTEXT: &[&str] = &["card", "cards", "pin", "pins", "cvv", "cvc", "iban", "pan"];
+// E.SEC20 (VM 541): not "cards" -- the plural is a list item ("Wallet / cards"), not a label for a
+// number, and it put a hotel booking code two lines later inside the window.
+const CARD_CONTEXT: &[&str] = &["card", "pin", "pins", "cvv", "cvc", "iban", "pan"];
 const SSN_CONTEXT: &[&str] = &["ssn", "social"];
 
 /// Credential words. On their own they are conversation; with a value beside them they are not.
@@ -219,6 +221,10 @@ const PHYSICAL_CREDENTIAL_PHRASES: &[&str] = &[
     "gate code",
     "alarm code",
     "lock code",
+    // E.SEC21 (542, 16 Oct): "locker code" does not contain "lock code", and a gym locker's
+    // code was saved where a bike lock's was refused.
+    "locker code",
+    "locker combination",
     "keypad code",
     "entry code",
     "access code",
@@ -228,14 +234,37 @@ const PHYSICAL_CREDENTIAL_PHRASES: &[&str] = &[
 
 /// A token credential's value is long. A household code is short and numeric.
 const DIGITAL_VALUE_MIN: usize = 6;
+
+#[cfg(test)]
+mod sec21_tests {
+    use super::contains_secret;
+
+    #[test]
+    fn a_locker_code_is_a_physical_credential_and_a_locker_number_is_not() {
+        assert!(contains_secret("My gym locker code is 3318"));
+        assert!(contains_secret("the locker combination is 4471"));
+        assert!(contains_secret("my bike lock code is 7741"), "E.SEC5's case, unchanged");
+        assert!(!contains_secret("my locker is number 12"));
+        assert!(!contains_secret("the locker room code of conduct"));
+    }
+}
 const PHYSICAL_VALUE_MIN: usize = 4;
 
 /// Is this byte offset the start of a token (rather than the middle of a word)?
 fn at_token_start(text: &str, at: usize) -> bool {
-    text[..at]
-        .chars()
-        .next_back()
-        .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+    escaped_separator_before(text, at)
+        || text[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+}
+
+/// E.SEC19b (the review's H1): does a JSON-style escape -- `\n`, `\t` or `\r`, two characters --
+/// end right before `at`? Canonical JSON writes a newline that way, so in `Card PIN:\n4821` the `n`
+/// stands against the number; it is a separator, not a letter of some word.
+fn escaped_separator_before(text: &str, at: usize) -> bool {
+    let b = text.as_bytes();
+    at >= 2 && b[at - 2] == b'\\' && matches!(b[at - 1], b'n' | b't' | b'r')
 }
 
 /// The maximal token beginning at `at`.
@@ -258,7 +287,8 @@ fn is_embedded(text: &str, start: usize, len: usize) -> bool {
     let mut trail = text[start + len..].chars();
     let (b1, b2) = (lead.next(), lead.next());
     let (a1, a2) = (trail.next(), trail.next());
-    let before = b1.is_some_and(|c| c.is_ascii_alphabetic());
+    // (E.SEC19b H1: the `n` of an escaped newline is not a letter of the run's token.)
+    let before = b1.is_some_and(|c| c.is_ascii_alphabetic()) && !escaped_separator_before(text, start);
     let after = a1.is_some_and(|c| c.is_ascii_alphabetic());
 
     // THE FRACTIONAL PART OF A DECIMAL is not a card. `0.5500005555555559` carries a 16-digit run
@@ -273,6 +303,134 @@ fn is_embedded(text: &str, start: usize, len: usize) -> bool {
     let truncated = a1 == Some('.') && a2.is_some_and(|c| c.is_ascii_digit());
 
     before || after || fractional || truncated
+}
+
+/// E.SEC20 (VM 541): is the run at `start` the number part of a letter-led code -- `AX-4471`,
+/// `ORD-20931`, a booking or an order reference? A card number, PIN or CVV is never written that
+/// way, unless the letters are the card word itself (`PIN-4821`, `cvv-123`), which stays refused.
+fn letter_led_code(text: &str, start: usize) -> bool {
+    let Some(head) = text[..start].strip_suffix('-') else { return false };
+    let letters: String = head.chars().rev().take_while(|c| c.is_ascii_alphabetic()).collect::<Vec<_>>().into_iter().rev().collect();
+    if letters.is_empty() || !at_token_start(head, head.len() - letters.len()) {
+        return false;
+    }
+    !CARD_CONTEXT.contains(&letters.to_ascii_lowercase().as_str())
+}
+
+/// E.SEC19 / E.SEC19b (M3): how far after a card/PIN word its number may start, in characters (not
+/// bytes: non-ASCII text must not shrink it).
+const CARD_VALUE_WINDOW: usize = 48;
+
+/// E.SEC19b (M1): how far before a PIN/CVV word its number may end, in characters -- "4821 is my
+/// pin", "Remember 4821, that's my ATM PIN."
+const PIN_BEFORE_WINDOW: usize = 24;
+
+/// E.SEC19: `dddd-dd-dd`, a real date (E.SEC19b: month 01-12, day 01-31) -- never a card or a PIN.
+fn is_iso_date(run: &str) -> bool {
+    let b = run.as_bytes();
+    if !(b.len() == 10 && b[4] == b'-' && b[7] == b'-' && b.iter().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())) {
+        return false;
+    }
+    let num = |i: usize| u32::from(b[i] - b'0') * 10 + u32::from(b[i + 1] - b'0');
+    (1..=12).contains(&num(5)) && (1..=31).contains(&num(8))
+}
+
+/// E.SEC19b (M2) / E.SEC19c (L1, L2) / E.SEC19d (L1): an IBAN starting at `at`, in any case: two
+/// letters, two digits, then groups of letters and digits joined by single spaces or hyphens, ending
+/// at a group boundary with 15 to 34 alphanumerics in all, and EITHER an ISO 7064 mod-97 checksum of
+/// 1 OR at least 12 digits -- a mistyped or cut-off IBAN still carries the bank and the account, and
+/// "iban de12 something about the form" is words, never 12 digits. The longest such span: a valid
+/// checksum first; else the longest whose last group holds a digit, so a trailing word stays out.
+fn iban_at(text: &str, at: usize) -> Option<(usize, usize)> {
+    let b = text.as_bytes();
+    if !(at + 4 <= b.len()
+        && b[at].is_ascii_alphabetic()
+        && b[at + 1].is_ascii_alphabetic()
+        && b[at + 2].is_ascii_digit()
+        && b[at + 3].is_ascii_digit()
+        && at_token_start(text, at))
+    {
+        return None;
+    }
+    let mut compact: Vec<u8> = Vec::with_capacity(34);
+    let (mut i, mut digits, mut group_has_digit) = (at, 0usize, false);
+    let (mut by_checksum, mut by_digits) = (None, None);
+    while i < b.len() && compact.len() < 34 {
+        if b[i].is_ascii_alphanumeric() {
+            compact.push(b[i].to_ascii_uppercase());
+            if b[i].is_ascii_digit() {
+                digits += 1;
+                group_has_digit = true;
+            }
+            i += 1;
+            let boundary = i == b.len() || !b[i].is_ascii_alphanumeric();
+            if boundary && (15..=34).contains(&compact.len()) {
+                if iban_checksum_ok(&compact) {
+                    by_checksum = Some((at, i - at));
+                } else if digits >= 12 && group_has_digit {
+                    by_digits = Some((at, i - at));
+                }
+            }
+        } else if matches!(b[i], b' ' | b'-') && i + 1 < b.len() && b[i + 1].is_ascii_alphanumeric() {
+            group_has_digit = false;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    by_checksum.or(by_digits)
+}
+
+/// ISO 7064 mod 97-10 over an upper-case IBAN: the first four moved to the end, letters as 10..35.
+fn iban_checksum_ok(iban: &[u8]) -> bool {
+    let mut r = 0u32;
+    for &c in iban[4..].iter().chain(&iban[..4]) {
+        r = if c.is_ascii_digit() {
+            (r * 10 + u32::from(c - b'0')) % 97
+        } else {
+            (r * 100 + u32::from(c - b'A') + 10) % 97
+        };
+    }
+    r == 1
+}
+
+/// E.SEC19b (L1): `dddd.dddd.dddd(.dddd)` standing on its own -- a card number written with dots --
+/// as `(start, byte_len, digits)`, the shape `digit_runs` gives.
+fn dotted_groups(text: &str) -> Vec<(usize, usize, String)> {
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 4 <= b.len() {
+        let four = |j: usize| j + 4 <= b.len() && b[j..j + 4].iter().all(u8::is_ascii_digit);
+        let standalone_start = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'.');
+        if four(i) && standalone_start {
+            let (mut j, mut groups) = (i + 4, 1usize);
+            while j < b.len() && b[j] == b'.' && four(j + 1) && groups < 5 {
+                j += 5;
+                groups += 1;
+            }
+            let standalone_end = j == b.len() || !(b[j].is_ascii_alphanumeric() || (b[j] == b'.' && j + 1 < b.len() && b[j + 1].is_ascii_digit()));
+            if (3..=4).contains(&groups) && standalone_end {
+                let digits: String = text[i..j].chars().filter(char::is_ascii_digit).collect();
+                out.push((i, j - i, digits));
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// E.SEC19b (L2): the letters right before `start` are only masking -- `x4242`, `XXXX4242` -- back
+/// to the start of a token.
+fn masked_lead(text: &str, start: usize) -> bool {
+    let b = text.as_bytes();
+    let mut i = start;
+    while i > 0 && matches!(b[i - 1], b'x' | b'X') {
+        i -= 1;
+    }
+    i < start && at_token_start(text, i)
 }
 
 fn luhn_ok(digits: &str) -> bool {
@@ -320,7 +478,82 @@ fn digit_runs(text: &str) -> Vec<(usize, usize, String)> {
 ///
 /// Order is deliberate: the cheapest and most certain shapes first, so a finding names the most
 /// specific reason it could.
+///
+/// E.SEC19c (M1): and the same text with its JSON escapes blanked. In `Card PIN:\u000a4821` or
+/// `Card details\f4111 …` an escape stands against the number and makes it look like part of a
+/// word; JSON written into a field (a body inside an argument, a blob in a memory, a log line)
+/// carries them. The view has the same length and only ASCII changed, so every offset is the same.
 pub fn first_sensitive(text: &str) -> Option<SensitiveFinding> {
+    first_sensitive_raw(text).or_else(|| json_escapes_blanked(text).and_then(|view| first_sensitive_raw(&view)))
+}
+
+/// `text` with every JSON escape decoded IN PLACE, or `None` when it holds none: the escape's bytes
+/// become spaces and its last byte the character it stands for, so the length -- and every offset --
+/// is unchanged. E.SEC19d: a RUN of backslashes before the escape letter is one escape (`\\f` is a
+/// form feed in JSON inside JSON), and the decoded character, not a space, ends it: a newline breaks
+/// a digit run where the decoded text would (`dates:\n2026-10-05\n2026-10-06` is two dates, not one
+/// 16-digit number). `4` becomes a `4`; a `\u` letter becomes `a`; any control or whitespace a
+/// newline.
+fn json_escapes_blanked(text: &str) -> Option<String> {
+    if !text.contains('\\') {
+        return None;
+    }
+    let b = text.as_bytes();
+    let mut out = b.to_vec();
+    let (mut i, mut changed) = (0usize, false);
+    while i < b.len() {
+        if b[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < b.len() && b[j] == b'\\' {
+            j += 1;
+        }
+        let decoded = match b.get(j) {
+            Some(b'n') => Some((1, b'\n')),
+            Some(b't') => Some((1, b'\t')),
+            Some(b'r') => Some((1, b'\r')),
+            Some(b'b' | b'f') => Some((1, b'\n')),
+            Some(&c @ (b'"' | b'/')) => Some((1, c)),
+            Some(b'u') if j + 5 <= b.len() && b[j + 1..j + 5].iter().all(u8::is_ascii_hexdigit) => {
+                let code = u32::from_str_radix(std::str::from_utf8(&b[j + 1..j + 5]).unwrap_or("0"), 16).unwrap_or(0);
+                let c = char::from_u32(code).unwrap_or(' ');
+                let byte = if c.is_ascii_graphic() {
+                    c as u8
+                } else if c.is_control() || c.is_whitespace() {
+                    b'\n'
+                } else if c.is_alphabetic() {
+                    b'a'
+                } else {
+                    b' '
+                };
+                Some((5, byte))
+            }
+            _ => None,
+        };
+        match decoded {
+            Some((len, byte)) => {
+                let end = j + len;
+                out[i..end].fill(b' ');
+                out[end - 1] = byte;
+                changed = true;
+                i = end;
+            }
+            None if j - i >= 2 => {
+                // `\\` alone: an escaped backslash, decoded to one.
+                out[i..j].fill(b' ');
+                out[j - 1] = b'\\';
+                changed = true;
+                i = j;
+            }
+            None => i = j,
+        }
+    }
+    changed.then(|| String::from_utf8(out).expect("only ASCII bytes were replaced, by ASCII"))
+}
+
+fn first_sensitive_raw(text: &str) -> Option<SensitiveFinding> {
     // ASCII-only lowering, and it MUST stay that way. Every offset below is found in `lower` and
     // then used to slice `text`, so the two must agree byte for byte. `to_lowercase()` is not
     // length-preserving — `İ` (U+0130, 2 bytes) lowers to 3 — which shifts every later offset and
@@ -372,7 +605,8 @@ pub fn first_sensitive(text: &str) -> Option<SensitiveFinding> {
     //    chance: the read-receipt audit on the box flagged 28 lines, and every one of them was a
     //    SHA-256 `chain` value with a card-shaped substring inside it. A real card is its own
     //    token, optionally grouped with spaces or hyphens — it is never buried in hex.
-    for (start, len, digits) in digit_runs(text) {
+    // (E.SEC19b L1: a card written with dots is one number too.)
+    for (start, len, digits) in digit_runs(text).into_iter().chain(dotted_groups(text)) {
         let n = digits.len();
         if !(13..=19).contains(&n)
             || !matches!(digits.as_bytes()[0], b'3'..=b'6')
@@ -401,10 +635,67 @@ pub fn first_sensitive(text: &str) -> Option<SensitiveFinding> {
             false
         })
     };
-    if has_ctx(CARD_CONTEXT) {
-        for (start, len, digits) in digit_runs(text) {
-            if digits.len() >= 4 {
+    // E.SEC19: the number must FOLLOW the context word, within CARD_VALUE_WINDOW bytes, and stand as
+    // itself. Any 4-digit run anywhere in a text that said "card" anywhere refused 614 of 8,060
+    // memories of this project ("approval card ... 2026-10-05", "pin the version ... 2026"). A date
+    // is never a card or a PIN; an IBAN's country code (`DE89 …`) is the one letter-led run kept.
+    // E.SEC19b: and a PIN or CVV may come BEFORE its word ("4821 is my pin"); an IBAN is known by its
+    // shape after the word, in any case (the harm gate lowercases); escapes are separators.
+    let card_words: Vec<(usize, usize, &str)> = CARD_CONTEXT
+        .iter()
+        .flat_map(|w| {
+            let mut found = Vec::new();
+            let mut from = 0usize;
+            while let Some(rel) = lower[from..].find(w) {
+                let at = from + rel;
+                if at_token_start(&lower, at) && token_at(&lower, at) == *w {
+                    found.push((at, at + w.len(), *w));
+                }
+                from = at + w.len();
+            }
+            found
+        })
+        .collect();
+    if !card_words.is_empty() {
+        // E.SEC19c (H1): only the NEAREST word on each side can be within its window, so find it by
+        // binary search instead of measuring every (run, word) pair -- that was cubic: 48 KB of
+        // "card ... 1234 x ..." took 13.7 s. And a char is at most 4 bytes, so a byte distance past
+        // 4x the window is out without counting a char.
+        let mut word_ends: Vec<usize> = card_words.iter().map(|&(_, end, _)| end).collect();
+        word_ends.sort_unstable();
+        // E.SEC19c (L3): not "pins" -- a number before "pins" is a count ("2048 pins to the board").
+        let mut pin_starts: Vec<usize> = card_words
+            .iter()
+            .filter(|&&(_, _, w)| matches!(w, "pin" | "cvv" | "cvc"))
+            .map(|&(at, _, _)| at)
+            .collect();
+        pin_starts.sort_unstable();
+        let within = |from: usize, to: usize, window: usize| to - from <= 4 * window && text[from..to].chars().count() <= window;
+        let tb = text.as_bytes();
+        for (start, len, digits) in digit_runs(text).into_iter().chain(dotted_groups(text)) {
+            let n = digits.len();
+            let standalone = !is_embedded(text, start, len) || masked_lead(text, start);
+            if n < 4 || !standalone || is_iso_date(&text[start..start + len]) || letter_led_code(text, start) {
+                continue;
+            }
+            let before = word_ends.partition_point(|&end| end <= start);
+            let follows = before > 0 && within(word_ends[before - 1], start, CARD_VALUE_WINDOW);
+            let after = pin_starts.partition_point(|&at| at < start + len);
+            // (E.SEC19c L3: `#5021` is an issue or a PR, never a PIN said before its word.)
+            let precedes = n <= 8
+                && !(start > 0 && tb[start - 1] == b'#')
+                && after < pin_starts.len()
+                && within(start + len, pin_starts[after], PIN_BEFORE_WINDOW);
+            if follows || precedes {
                 return find(SensitiveKind::CardContextNumber, start, len);
+            }
+        }
+        // E.SEC19c: an IBAN after ANY card word ("card DE89 …" too); its checksum keeps words out.
+        for &(_, end, _) in &card_words {
+            for (offset, _) in text[end..].char_indices().take(CARD_VALUE_WINDOW + 1) {
+                if let Some((at, len)) = iban_at(text, end + offset) {
+                    return find(SensitiveKind::CardContextNumber, at, len);
+                }
             }
         }
     }
@@ -1239,5 +1530,364 @@ mod sec1b {
         assert!(sensitive_findings("").is_empty());
         // Termination on a degenerate input, not just a clean one.
         let _ = sensitive_findings(&"sk-abc123 ".repeat(500));
+    }
+}
+
+/// E.SEC19 — a number is a card's only when it follows the card word, close by, as itself.
+#[cfg(test)]
+mod sec19 {
+    use super::*;
+
+    /// Card, PIN, CVV and IBAN numbers that must still be refused, each as a card-context number.
+    #[test]
+    fn a_number_that_follows_the_word_is_still_refused() {
+        for text in [
+            "my card ends in 4242",
+            "the PIN for the garage door is 4821",
+            "my debit card number, the one from Chase, is 4471 9302 1122 8890",
+            "cvv 1234",
+            "iban DE89 3704 0044 0532 0130 00",
+            "PIN 4821 unlocked",
+            "my card pin is 4471-9302-1122-8890",
+            "my card is 4471 9302 1122 8890",
+        ] {
+            let got = first_sensitive(text).unwrap_or_else(|| panic!("MISSED: {text:?}"));
+            assert_eq!(got.kind, SensitiveKind::CardContextNumber, "{text:?} -> {got:?}");
+        }
+    }
+
+    /// What this project writes beside the word "card" or "pin", every one refused before.
+    #[test]
+    fn a_date_a_version_an_address_a_hash_or_a_number_before_the_word_is_not_a_card() {
+        for text in [
+            "approval card shipped 2026-10-05",
+            "pin the engine version to 0.23.0 for the release we cut in 2026",
+            "a 4090 card",
+            "card bottom - 12",
+            // Hashes AFTER the word, inside the window: letters on both sides of the run, and letters
+            // before it only (lower case, so not an IBAN's country code).
+            "the card merged in e8903b08 today",
+            "the card merged as db948211 today",
+        ] {
+            assert_eq!(first_sensitive(text), None, "FALSE POSITIVE on {text:?}");
+        }
+    }
+
+    /// The known cost of the window: a 4-digit number within 32 bytes after "pin" is refused even when
+    /// it is a year, because a PIN can look like one ("pin 1987"). The prereg's K3 listed this exact
+    /// sentence as one to pass; that was the expectation wrong, not the rule.
+    #[test]
+    fn a_year_close_after_pin_is_still_refused() {
+        // And a port 16 bytes after "card": the colon is not a dot, so it is not "embedded"
+        // (the prereg's K3 also listed this one wrongly).
+        for text in ["pin the version to 0.23.0 in 2026", "pin 1987", "the status card reads 192.168.4.35:8094", "green card timeline ~2030"] {
+            let got = first_sensitive(text).unwrap_or_else(|| panic!("MISSED: {text:?}"));
+            assert_eq!(got.kind, SensitiveKind::CardContextNumber, "{text:?}");
+        }
+    }
+
+    /// A real card number is caught with no card word anywhere, and far before one (the PAN rule).
+    #[test]
+    fn a_luhn_card_number_is_caught_wherever_it_stands() {
+        for text in ["charge 4111 1111 1111 1111 today", "4111 1111 1111 1111, and much later in this note the word card"] {
+            assert_eq!(first_sensitive(text).map(|f| f.kind), Some(SensitiveKind::PaymentPan), "{text:?}");
+        }
+    }
+}
+
+/// E.SEC19b -- the independent review of E.SEC19, as tests. `first_sensitive` also guards the outward
+/// tool-call check (canonical JSON), the harm gate (lowercased) and log redaction.
+#[cfg(test)]
+mod sec19b {
+    use super::*;
+
+    fn refused(text: &str) -> bool {
+        first_sensitive(text).is_some()
+    }
+
+    /// H1: a newline or tab written as a JSON escape is a separator, not a letter of the number's token.
+    #[test]
+    fn json_escapes_do_not_hide_a_number() {
+        for text in [
+            r#"{"text":"Card details\n4111 1111 1111 1111"}"#,
+            r#"{"body":"Card PIN:\n4821"}"#,
+            r#"{"body":"New PIN\t4821"}"#,
+            r#"{"text":"cvv\n1234"}"#,
+            r#"{"text":"iban\nDE89370400440532013000"}"#,
+            r#"{"body":"Note\npin 4821"}"#,
+        ] {
+            assert!(refused(text), "MISSED: {text}");
+            assert!(contains_secret(text), "the wrapper must agree: {text}");
+        }
+    }
+
+    /// M1: a PIN or CVV said before its word.
+    #[test]
+    fn a_pin_before_its_word_is_refused() {
+        for text in [
+            "4821 is my pin",
+            "Remember 4821, that's my ATM PIN.",
+            "1234 is the cvv on my amex",
+            "4821\n(that's the garage pin)",
+        ] {
+            assert_eq!(first_sensitive(text).map(|f| f.kind), Some(SensitiveKind::CardContextNumber), "{text:?}");
+        }
+        // A long number before "pin" is an order or an id, not a PIN (4 to 8 digits only).
+        assert!(!refused("1234567890 then pin"));
+        // Only for pin/cvv: a number before "card" is a model or a count.
+        assert!(!refused("a 4090 card"));
+        assert!(!refused("released 2028-09-30, the card is due"));
+    }
+
+    /// M2: IBANs in any case, with or without spaces, with letters in the account part.
+    #[test]
+    fn an_iban_is_known_by_its_shape() {
+        for text in [
+            "iban DE89 3704 0044 0532 0130 00",
+            "iban de89 3704 0044 0532 0130 00",
+            "iban de89370400440532013000",
+            "my iban is gb29nwbk60161331926819",
+            "iban GB29NWBK60161331926819",
+            "iban NL91ABNA0417164300",
+            "iban FR14 2004 1010 0505 0001 3M02 606",
+            "IBAN: DE89 3704 0044 0532 0130 00",
+        ] {
+            assert_eq!(first_sensitive(text).map(|f| f.kind), Some(SensitiveKind::CardContextNumber), "{text:?}");
+        }
+        assert!(!refused("the iban field is in the bank form"), "words after iban are not an IBAN");
+    }
+
+    /// M3: the window is 48 characters, counted in characters.
+    #[test]
+    fn the_window_is_forty_eight_characters() {
+        for text in [
+            "my debit card number, the one from Chase Bank, is 4471 9302 1122 8890",
+            "Mom's PIN for her Bank of America ATMs is 4821",
+            "My PIN is something I keep forgetting. It is 4821.",
+            "my pin \u{2014} the one for the caf\u{e9} \u{2014} is 4821",
+        ] {
+            assert!(refused(text), "MISSED: {text:?}");
+        }
+        // The bound itself: 48 characters between the word and the number is in, 49 is out.
+        let after = |n: usize| format!("pin{}4821", " ".repeat(n));
+        assert!(refused(&after(48)), "48 characters after the word");
+        assert!(!refused(&after(49)), "49 characters after the word");
+        // In characters, not bytes: 46 two-byte letters plus two spaces are 48 characters but 94 bytes.
+        assert!(refused(&format!("pin {} 4821", "\u{e9}".repeat(46))), "the window counted bytes");
+        // And before the word: 24 in, 25 out.
+        let before = |n: usize| format!("4821{}pin", " ".repeat(n));
+        assert!(refused(&before(24)), "24 characters before the pin word");
+        assert!(!refused(&before(25)), "25 characters before the pin word");
+    }
+
+    /// L1, L2: dotted card numbers and masked last fours.
+    #[test]
+    fn dotted_and_masked_numbers_are_refused() {
+        for text in ["card 4111.1111.1111.1111", "card 4471.9302.1122.8890", "card x4242", "card ending x4242", "card XXXX4242", "card xxxx4242"] {
+            assert!(refused(text), "MISSED: {text:?}");
+        }
+        assert_eq!(first_sensitive("send it to 4111.1111.1111.1111").map(|f| f.kind), Some(SensitiveKind::PaymentPan));
+        assert!(!refused("the card version 2.10.4.1"), "a version is not a dotted card");
+    }
+
+    /// Info: only a real date is excused; a card-shaped "date" with month 93 is not one.
+    #[test]
+    fn only_a_real_date_is_excused() {
+        assert!(refused("card 4471-93-02"));
+        assert!(refused("card expires 2028-13-45"));
+        assert!(!refused("approval card shipped 2026-10-05"));
+        assert!(!refused("the card is due 2028-09-30"));
+    }
+
+    /// L3, accepted: letters glued to the number. A real PIN is numeric; recorded so a change shows.
+    #[test]
+    fn letters_glued_to_the_number_are_the_accepted_cost() {
+        for text in ["pin:abc1234", "card v4471"] {
+            assert!(!refused(text), "{text:?}: L3 changed -- update the ledger");
+        }
+    }
+}
+
+/// E.SEC19c -- the independent re-review of E.SEC19b, as tests.
+#[cfg(test)]
+mod sec19c {
+    use super::*;
+
+    fn refused(text: &str) -> bool {
+        first_sensitive(text).is_some()
+    }
+
+    /// M1: every JSON escape, not only \n \t \r, is a separator -- and \r on its own (L4).
+    #[test]
+    fn every_json_escape_is_a_separator() {
+        for text in [
+            r#"{"body":"Card PIN:\u000a4821"}"#,
+            r#"{"text":"Card details\f4111 1111 1111 1111"}"#,
+            r#"{"text":"Card details\b4111 1111 1111 1111"}"#,
+            r#"{"text":"Card details\u000b4111 1111 1111 1111"}"#,
+            r#"{"text":"pin 4821"}"#,
+            r#"{"body":"New PIN\r4821"}"#,
+        ] {
+            assert!(refused(text), "MISSED: {text}");
+        }
+        // A view changes nothing for text without escapes, and never finds what is not there.
+        assert!(!refused(r#"{"text":"approval card\nshipped 2026-10-05"}"#));
+    }
+
+    /// L1, L2: an IBAN by its checksum, spaced or hyphenated, after any card word; words are not one.
+    #[test]
+    fn an_iban_is_a_valid_checksum_not_a_shape() {
+        for text in [
+            "IBAN DE89-3704-0044-0532-0130-00",
+            "card DE89 3704 0044 0532 0130 00",
+            "iban DE89 3704 0044 0532 0130 00 thanks",
+            // E.SEC19d (L1): a typo or a cut-off still carries the bank and the account.
+            "iban DE88 3704 0044 0532 0130 00",
+        ] {
+            assert!(refused(text), "MISSED: {text:?}");
+        }
+        for text in [
+            "the iban parser moved to py39 runtime last week",
+            "iban de12 something about the form",
+            "iban check: see ab12 and the docs for details please",
+            "iban field width is ab12 cd34 ef56 gh78",
+        ] {
+            assert!(!refused(text), "FALSE POSITIVE on {text:?}");
+        }
+        // The window: the IBAN starting 48 characters after the word is in, 49 out (L4).
+        assert!(refused(&format!("iban{}DE89370400440532013000", " ".repeat(48))));
+        assert!(!refused(&format!("iban{}DE89370400440532013000", " ".repeat(49))));
+        // Glued into a word is the accepted L3: `xDE89…` is not at a token start (L4).
+        assert!(!refused("iban xDE89370400440532013000"));
+    }
+
+    /// L3: a count before "pins", an issue number before "pin".
+    #[test]
+    fn counts_and_issue_numbers_before_pin_pass() {
+        for text in ["uploaded 2048 pins to the board", "PR #5021: pin tokio to 1.38"] {
+            assert!(!refused(text), "FALSE POSITIVE on {text:?}");
+        }
+        assert!(refused("1234 is the cvc"), "cvc before its word (L4)");
+    }
+
+    /// L4: what the re-review's surviving mutants changed, each pinned.
+    #[test]
+    fn the_rereview_mutants_each_have_a_witness() {
+        assert!(refused("card expires 2028-09-45"), "a good month, a bad day: not a date");
+        assert!(!refused("card 1234.5678"), "two dotted groups are not a card");
+        assert!(!refused("card ax4242"), "masking must start a token");
+    }
+
+    /// H1: linear, not cubic. E.SEC19b took 13.7 s on the first of these, 22.5 s on the second.
+    #[test]
+    fn many_words_and_many_numbers_are_checked_in_linear_time() {
+        let inputs = [
+            "card ".repeat(4000) + &"lorem ".repeat(20) + &"1234 x ".repeat(4000),
+            "approval card noted. ".repeat(300) + &(0..20_000).map(|i| format!("row {:04} x ", i % 10_000)).collect::<String>(),
+            "1234 x ".repeat(2000) + &"lorem ".repeat(20) + &"pin ".repeat(2000),
+        ];
+        for input in &inputs {
+            let t = std::time::Instant::now();
+            let _ = first_sensitive(input);
+            assert!(t.elapsed() < std::time::Duration::from_secs(1), "{} KB took {:?}", input.len() / 1024, t.elapsed());
+        }
+        // One word, then numbers ever farther from it: counting the chars of each distance would be
+        // ~35 billion steps (quadratic; std counts fast, so it takes this many to show); the byte
+        // bound answers each in one comparison. (Every number out of the window, or the first one
+        // would end the scan.)
+        let far = "card ".to_string() + &"lorem ".repeat(20) + &"1234 x ".repeat(100_000);
+        let t = std::time::Instant::now();
+        let _ = first_sensitive(&far);
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "one word, 100,000 numbers took {:?}", t.elapsed());
+    }
+
+    /// H1: the NEAREST word decides -- a number close after a later word is caught though an earlier
+    /// word is far away.
+    #[test]
+    fn the_nearest_word_decides() {
+        let text = "card".to_string() + &" lorem".repeat(20) + " pin 4821";
+        assert_eq!(first_sensitive(&text).map(|f| f.kind), Some(SensitiveKind::CardContextNumber));
+    }
+}
+
+/// E.SEC19d -- the third independent review of E.SEC19c, as tests.
+#[cfg(test)]
+mod sec19d {
+    use super::*;
+
+    fn refused(text: &str) -> bool {
+        first_sensitive(text).is_some()
+    }
+
+    /// L1: a mistyped or cut-off IBAN, and the shortest real one (Norway, 15).
+    #[test]
+    fn a_mistyped_or_short_iban_is_refused() {
+        for text in [
+            "iban DE89 3704 0044 0532 0130 01",
+            "iban de89 3704 0044 0532 0130 0",
+            "iban ES91 2100 0418 4502 0005 1333",
+            "IBAN: FR14 2004 1010 0505 0001 3M02 607",
+            "iban GB29NWBK60161331926818",
+            "iban NO93 8601 1117 947",
+        ] {
+            assert!(refused(text), "MISSED: {text:?}");
+        }
+        // The span ends at the IBAN, not at the word after it.
+        let text = "iban DE89 3704 0044 0532 0130 01 thanks";
+        let f = first_sensitive(text).unwrap();
+        assert_eq!(&text[f.start..f.start + f.len], "DE89 3704 0044 0532 0130 01");
+    }
+
+    /// L2: JSON inside JSON.
+    #[test]
+    fn a_double_encoded_escape_is_a_separator() {
+        for text in [
+            r#"{"body":"{\"text\":\"Card details\\f4111 1111 1111 1111\"}"}"#,
+            r#"{"body":"{\"text\":\"Card PIN:\\u000a4821\"}"}"#,
+            r#"{"body":"{\"text\":\"iban\\u000aDE89370400440532013000\"}"}"#,
+        ] {
+            assert!(refused(text), "MISSED: {text}");
+        }
+    }
+
+    /// L3: decoded escapes break digit runs where the decoded text does.
+    #[test]
+    fn an_escaped_newline_breaks_a_digit_run() {
+        for text in [r#"{"text":"approval card dates:\n2026-10-05\n2026-10-06"}"#, r#"{"rows":"id\tqty\n5105\t1051\n0510\t5100"}"#] {
+            assert!(!refused(text), "FALSE POSITIVE on {text}");
+        }
+        // And an escaped digit is a digit.
+        assert!(refused(r#"{"text":"pin 4821"}"#));
+    }
+
+    /// L4: the before side's NEAREST pin word decides; the byte bound is 4 per character.
+    #[test]
+    fn the_before_side_and_the_byte_bound_are_pinned() {
+        let text = "4821 is my pin".to_string() + &" lorem".repeat(20) + " pin";
+        assert!(refused(&text), "the nearest pin word after the number decides");
+        // 46 four-byte characters plus two spaces: 48 characters, 186 bytes.
+        assert!(refused(&format!("pin {} 4821", "\u{1f511}".repeat(46))), "the byte bound is under 4 per char");
+    }
+}
+
+/// E.SEC20 (VM 541): a booking code beside a packing list's "cards" is not a card number.
+#[cfg(test)]
+mod sec20 {
+    use super::*;
+
+    #[test]
+    fn a_letter_led_code_is_not_a_card_number() {
+        let packing = "Weekend packing list \u{2014} two nights away\n\nDocuments & money\n- ID / driver's license\n- Wallet / cards\n- Cash\n- Hotel confirmation (AX-4471)\n\nMisc";
+        assert_eq!(first_sensitive(packing), None, "the 541 packing list");
+        assert_eq!(first_sensitive("my order ORD-20931 was paid by card"), None);
+        // The plural is a list item, not a label: a room number near it is not a card number.
+        assert_eq!(first_sensitive("- Wallet / cards
+- Cash
+- Room 4471"), None);
+        assert_eq!(first_sensitive("card ref AX-4471"), None, "a code right after the word");
+        // The exception: letters that are themselves the card word still lead a card number.
+        for text in ["Hotel confirmation AX-4471, card ending 4242", "my card: PIN-4821", "my card pin is 4821"] {
+            assert!(first_sensitive(text).is_some(), "MISSED: {text:?}");
+        }
     }
 }

@@ -2675,9 +2675,9 @@ impl RecipeStore {
         limit: Option<usize>,
     ) -> anyhow::Result<Vec<NoticeRow>> {
         let order = if newest_first {
-            "ORDER BY created_ms DESC,notice_id DESC"
+            "ORDER BY created_ms DESC,rowid DESC"
         } else {
-            "ORDER BY created_ms,notice_id"
+            "ORDER BY created_ms,rowid"
         };
         let sql = format!(
             "SELECT {NOTICE_COLUMNS} FROM mind_notices WHERE operator_id=?1 {order} LIMIT ?2"

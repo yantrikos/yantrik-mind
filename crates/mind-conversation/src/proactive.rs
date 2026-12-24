@@ -1512,7 +1512,7 @@ impl super::ConversationEngine {
     /// own `t` after an awaited read, so a timestamp-derived join matches only the rows where
     /// the millisecond happened not to tick over (see ledger E.P2).
     pub async fn note_proactive_sent(&self) -> String {
-        let now = chrono::Utc::now().timestamp_millis();
+        let mut now = chrono::Utc::now().timestamp_millis();
         let p_raw = self
             .memory
             .proactive_receptivity()
@@ -1521,17 +1521,17 @@ impl super::ConversationEngine {
             .flatten()
             .unwrap_or(0.5);
         let p = self.shrunk_judgment_p("engagement", p_raw).await;
-        let r#ref = now.to_string();
-        self.commit_engagement(
-            "proactive",
-            &r#ref,
-            "telegram",
-            now,
-            p,
-            "recipient engages within 90m",
-        )
-        .await;
-        r#ref
+        // Every call here is a new send, and the ref is its time. A ref already taken is therefore
+        // another send of the same millisecond, not a retry of this one: take the next free one, or
+        // this send is never graded (#80).
+        loop {
+            let r#ref = now.to_string();
+            let claim = "recipient engages within 90m";
+            if self.commit_engagement("proactive", &r#ref, "telegram", now, p, claim).await {
+                return r#ref;
+            }
+            now += 1;
+        }
     }
 
     /// L3c: ONE displayed line earns ONE engagement claim. The claim is keyed by a deterministic

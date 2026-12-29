@@ -2836,6 +2836,16 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
     dot / (na.sqrt() * nb.sqrt())
 }
 
+/// The time of the newest evidence for a belief that somebody gave: not what speaks against it, and not upkeep.
+fn noted_ms(n: &CognitiveNode) -> Option<mind_types::UnixMillis> {
+    let NodePayload::Belief(b) = &n.payload else { return None };
+    b.evidence_trail
+        .iter()
+        .filter(|e| e.weight > 0.0 && e.source != "retro-dedup" && !e.source.starts_with("consolidated-from:"))
+        .map(|e| (e.timestamp * 1000.0) as mind_types::UnixMillis)
+        .max()
+}
+
 fn belief_item(n: &CognitiveNode) -> MemoryItem {
     let prop = node_prop(n).unwrap_or("").to_string();
     MemoryItem {
@@ -2845,6 +2855,7 @@ fn belief_item(n: &CognitiveNode) -> MemoryItem {
         confidence: n.attrs.confidence,
         certainty: n.attrs.confidence,
         updated_ms: n.attrs.last_updated_ms,
+        noted_ms: noted_ms(n),
         evidence_count: evidence_count(n),
     }
 }
@@ -4047,6 +4058,7 @@ fn list_goal_prefs(db: &YantrikDB, kind: &str) -> std::result::Result<Vec<Memory
             confidence: 1.0,
             certainty: 1.0,
             updated_ms: 0,
+            noted_ms: None,
             evidence_count: 0,
         })
         .collect())
@@ -6573,6 +6585,7 @@ impl MemoryFacade for MemoryHandle {
                     confidence: 1.0,
                     certainty: 1.0,
                     updated_ms: t.due_ms.unwrap_or(0),
+                    noted_ms: None,
                     evidence_count: 0,
                 });
             }

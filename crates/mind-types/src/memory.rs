@@ -158,6 +158,10 @@ pub struct MemoryItem {
     pub confidence: f64,
     pub certainty: f64,
     pub updated_ms: UnixMillis,
+    /// When something last spoke FOR it, for a belief that was noted. Not `updated_ms`: weakening an old belief for a new one, and
+    /// upkeep such as merging duplicates, touch that too, and would make the old fact look like the newest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noted_ms: Option<UnixMillis>,
     #[serde(default)]
     pub evidence_count: u32,
 }

@@ -357,8 +357,9 @@ impl MemoryServer {
                     "statement": r.item.text,
                     "confidence": (r.item.confidence * 1000.0).round() / 1000.0,
                     "evidence_count": r.item.evidence_count,
-                    // When it was last said. Without it a mind that is told "the newest wins" cannot tell which one that is.
-                    "updated_ms": r.item.updated_ms,
+                    // When something last spoke for it. Without it a mind that is told "the newest wins" cannot tell which one that is;
+                    // null when only upkeep is on record.
+                    "updated_ms": r.item.noted_ms,
                     "score": (r.score * 10000.0).round() / 10000.0,
                     "why": r.why,
                 })
@@ -595,6 +596,23 @@ mod tests {
         let row = got["results"].as_array().unwrap().iter().find(|r| r["statement"] == "The dentist moved to Friday").cloned().unwrap();
         let said = row["updated_ms"].as_i64().unwrap_or_default();
         assert!((before - 2_000..before + 60_000).contains(&said), "{row}");
+    }
+
+    /// Correcting a fact says the new one and then weakens the old one: the old one was touched last and is still the older fact.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fact_that_was_corrected_is_older_than_the_one_that_corrects_it() {
+        let mem = MemoryHandle::spawn(":memory:", 64).unwrap();
+        let tell = |said: &str, polarity: f64| BeliefAssertion { statement: said.into(), polarity, weight: 1.0, source_event: None, provenance: "told".into() };
+        let (old, new) = ("The dentist is on Thursday", "The dentist is on Friday");
+        for (said, polarity) in [(old, 1.0), (new, 1.0), (old, -1.0)] {
+            mem.remember_as_belief(tell(said, polarity)).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        }
+        let s = MemoryServer::new(mem.clone());
+        let got = text(s.recall(input(json!({"query": "when is the dentist", "include": "beliefs"}))).await.unwrap());
+        let when = |said: &str| got["results"].as_array().unwrap().iter().find(|r| r["statement"] == said).map(|r| r["updated_ms"].as_i64().unwrap());
+        let (then, now) = (when(old), when(new));
+        assert!(now.is_some() && then.is_none_or(|then| then < now.unwrap()), "{got}");
     }
 
     /// E.STAMP1: a belief lists who put its evidence there -- a client through the server, and

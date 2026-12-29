@@ -357,6 +357,8 @@ impl MemoryServer {
                     "statement": r.item.text,
                     "confidence": (r.item.confidence * 1000.0).round() / 1000.0,
                     "evidence_count": r.item.evidence_count,
+                    // When it was last said. Without it a mind that is told "the newest wins" cannot tell which one that is.
+                    "updated_ms": r.item.updated_ms,
                     "score": (r.score * 10000.0).round() / 10000.0,
                     "why": r.why,
                 })
@@ -581,6 +583,18 @@ mod tests {
             why_retrieved: vec![],
         };
         assert_eq!(memory_json(&old)["written_by"], "before stamping");
+    }
+
+    /// What a mind recalls is weighed by its age ("the newest wins"), so a belief says when it was last said, as a memory does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recalled_belief_says_when_it_was_last_said() {
+        let before = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        let s = MemoryServer::new(MemoryHandle::spawn(":memory:", 64).unwrap());
+        s.believe(input(json!({"statement": "The dentist moved to Friday"}))).await.unwrap();
+        let got = text(s.recall(input(json!({"query": "when is the dentist", "include": "beliefs"}))).await.unwrap());
+        let row = got["results"].as_array().unwrap().iter().find(|r| r["statement"] == "The dentist moved to Friday").cloned().unwrap();
+        let said = row["updated_ms"].as_i64().unwrap_or_default();
+        assert!((before - 2_000..before + 60_000).contains(&said), "{row}");
     }
 
     /// E.STAMP1: a belief lists who put its evidence there -- a client through the server, and

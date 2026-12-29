@@ -9711,6 +9711,24 @@ MIIEvg==" });
         );
     }
 
+    /// Two copies of one belief, said on two days: whichever is kept, the fact was last noted on the later one.
+    #[test]
+    fn a_merged_copy_hands_on_when_it_was_noted() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let mut alloc = NodeIdAllocator::new();
+        for (text, said) in [("The bike is in the garage", 1_000.0), ("the bike is in the garage.", 9_000.0), ("The hose is in the shed", 9_000.0), ("the hose is in the shed.", 1_000.0)] {
+            let trail = vec![yantrikdb_core::state::EvidenceEntry { source: "told".into(), weight: 1.0, timestamp: said }];
+            let payload = BeliefPayload { proposition: text.into(), log_odds: 1.0, domain: "general".into(), evidence_trail: trail, user_confirmed: false };
+            db.persist_cognitive_node(&CognitiveNode::new(alloc.alloc(NodeKind::Belief), text.into(), NodePayload::Belief(payload))).unwrap();
+        }
+        assert_eq!(retro_dedup_beliefs(&db), 2);
+        let kept = all_beliefs(&db);
+        assert_eq!(kept.len(), 2);
+        for node in &kept {
+            assert_eq!(noted_ms(node), Some(9_000_000), "{:?}", node_prop(node));
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn beliefs_reinforce_restatement_keep_contradiction_separate() {
         // A near-identical restatement reinforces the SAME node; a contradicting version (low overlap)

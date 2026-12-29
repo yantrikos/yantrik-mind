@@ -529,7 +529,7 @@ mcp-spec
 rust-async
 kubernetes-1.35
 us-immigration-reference
-walmart-api-2026
+retailer-api-2026
 ```
 
 Incoming goal:

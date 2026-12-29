@@ -355,3 +355,24 @@ fn the_chain_refuses_early_releases_foreign_shown_and_backward_time() {
     assert!(store.notice_history("primary", 10).is_err());
     let _ = lease;
 }
+
+/// Two notices of the same millisecond come out in the order they were queued, not by their hash.
+#[test]
+fn notices_of_one_millisecond_keep_the_order_they_were_queued_in() {
+    let store = RecipeStore::open(":memory:").unwrap();
+    let ids: Vec<String> = (0..12)
+        .map(|i| {
+            store
+                .queue_notice("primary", NoticeKind::Pattern, &format!("line {i}"), &format!("k{i}"), 1_000)
+                .unwrap()
+                .notice_id
+        })
+        .collect();
+    let leased: Vec<String> = store
+        .lease_notices("primary", 1_000, 60_000, 50)
+        .unwrap()
+        .into_iter()
+        .map(|n| n.notice_id)
+        .collect();
+    assert_eq!(leased, ids);
+}

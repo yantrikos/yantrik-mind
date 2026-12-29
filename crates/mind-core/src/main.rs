@@ -145,6 +145,16 @@ async fn main() -> anyhow::Result<()> {
         println!("{}", mind_core::build_commit());
         return Ok(());
     }
+    // E.CMD1b: what this binary can do, the same marker package.sh and the OS read from its bytes.
+    if std::env::args().nth(1).as_deref() == Some("--capabilities") {
+        println!("{}", mind_core::CAPABILITIES);
+        return Ok(());
+    }
+    // E.SIGTERM1: stoppable as PID 1 too.
+    #[cfg(unix)]
+    if let Err(e) = mind_core::exit_on_sigterm() {
+        eprintln!("[mind] could not listen for SIGTERM: {e}");
+    }
 
     // Wallet custody is an operator-only bootstrap path. Handle it before model, memory, web, or
     // channel startup so key material cannot accidentally enter a prompt, trace, or live memory.
@@ -159,6 +169,7 @@ async fn main() -> anyhow::Result<()> {
         return mind_core::setup::run();
     }
 
+    println!("{} (commit {})", mind_core::CAPABILITIES, mind_core::build_commit());
     let (backend, name) = build_backend();
     // HOW MANY MODEL CALLS MAY BE IN FLIGHT AT ONCE.
     //
@@ -194,7 +205,7 @@ async fn main() -> anyhow::Result<()> {
         pool = pool.with_private_backend(local_be, &local_label);
         println!("brain: LOCAL primary + private lane active ({local_label}) — private turns stay home, fail closed on outage");
     } else {
-        println!("brain: no local endpoint (YM_LOCAL_OLLAMA_URL unset) — cloud provider '{name}', private turns escalate+audit");
+        println!("{}", mind_core::no_local_lane_banner(&name, pool.private_lane_configured()));
     }
 
     let db = std::env::var("YM_DB").unwrap_or_else(|_| ":memory:".to_string());

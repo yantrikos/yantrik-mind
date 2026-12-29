@@ -94,10 +94,49 @@ pub fn scope_allows(
     };
     match scope {
         PrivacyScope::Public => true,
-        PrivacyScope::Household => in_list(household_csv),
+        // E.HH1: the scopes are ordered, so a provider cleared for private context is cleared for
+        // household context too (a gateway the person agreed to share with could not search).
+        PrivacyScope::Household => in_list(household_csv) || private_cleared(provider, private_csv),
         // The private lane never falls back to the household list — owned hardware or refusal.
-        PrivacyScope::Private => in_list(private_csv),
+        // E.PRIV2: and it clears a provider by name, every link of a chain, never by substring.
+        PrivacyScope::Private => private_cleared(provider, private_csv),
     }
+}
+
+/// E.PRIV2: the links a route label names -- `chain[a -> b]`, `a -> b`, `brain-pool/x[a,b]`, or one.
+fn route_links(label: &str) -> Vec<String> {
+    let l = label.trim();
+    let inner = l
+        .strip_prefix("chain[")
+        .and_then(|r| r.strip_suffix(']'))
+        .or_else(|| l.split_once('[').filter(|(head, _)| head.starts_with("brain-pool/")).and_then(|(_, r)| r.strip_suffix(']')))
+        .unwrap_or(l);
+    inner
+        .split(|c| c == ',')
+        .flat_map(|part| part.split("->"))
+        .map(|x| x.trim().to_lowercase())
+        .filter(|x| !x.is_empty())
+        .collect()
+}
+
+/// E.PRIV2: may private context go over `label`? Every link must be cleared by an entry naming its
+/// provider (an entry without a model part) or the link exactly (an entry with one). Substrings
+/// cleared `minimax` for `nim`, an `ollama-cloud:qwen…` model for `qwen`, and a whole chain for any
+/// one of its links. `ollama` is the catalogue's other name for Ollama Cloud, never the local lane.
+fn private_cleared(label: &str, private_csv: &str) -> bool {
+    let entries: Vec<String> = private_csv.split(',').map(|x| x.trim().to_lowercase()).filter(|x| !x.is_empty()).collect();
+    let links = route_links(label);
+    !links.is_empty()
+        && links.iter().all(|link| {
+            let provider = link.split(':').next().unwrap_or("").trim();
+            entries.iter().any(|e| {
+                if e.contains(':') {
+                    e == link
+                } else {
+                    e == provider || (e == "ollama" && provider == "ollama-cloud")
+                }
+            })
+        })
 }
 
 /// Per-scope authorized-dispatch/refused counters — the audit trail `ym privacy` renders.
@@ -166,6 +205,68 @@ pub fn privacy_lane_counts() -> serde_json::Value {
 
 pub fn privacy_escalated_count() -> u64 {
     PRIVACY_ESCALATED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// E.PRIV1: how many Private-scope requests the gate has refused. Since a private-grounded turn no
+/// longer escalates, this is what moves when a path carrying private context ATTEMPTED the private
+/// lane on a pool with no cleared provider -- the structural proof `privacy_escalated_count` was.
+pub fn privacy_private_refused_count() -> u64 {
+    PRIVACY_REFUSED[scope_idx(PrivacyScope::Private)].load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// E.PRIV1: an in-process backend (the pool label `scripted`: the offline fallback, and every pool
+/// a test builds without naming a provider). Private context given to it never leaves the process,
+/// so it is not a cloud and needs no consent.
+fn in_process(provider: &str) -> bool {
+    provider == "scripted"
+}
+
+/// E.PRIV1: a provider id as a person knows it.
+fn provider_display(id: &str) -> String {
+    match id {
+        "nanogpt" => "NanoGPT",
+        "ollama-cloud" | "ollama" => "Ollama Cloud",
+        "minimax" => "MiniMax",
+        "nim" | "nvidia-nim" => "NVIDIA NIM",
+        "groq" => "Groq",
+        "openrouter" => "OpenRouter",
+        "anthropic" => "Anthropic",
+        "claude-cli" => "Claude",
+        "qwen" | "qwencloud" => "Qwen Cloud",
+        other => return other.to_string(),
+    }
+    .to_string()
+}
+
+/// E.PRIV1 (Pranab, 11 Oct): what the person is told when a private-grounded request would go to a
+/// cloud they have not agreed to share with. Names every provider in the route (`chain[a -> b]`,
+/// `a -> b`, or one spec), once each.
+pub fn no_consent_sentence(route: &str) -> String {
+    let inner = route.trim().strip_prefix("chain[").and_then(|r| r.strip_suffix(']')).unwrap_or(route.trim());
+    let mut names: Vec<String> = Vec::new();
+    for spec in inner.split("->") {
+        let id = split_spec(spec.trim()).0;
+        if id.is_empty() {
+            continue;
+        }
+        let name = provider_display(id);
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let count = names.len();
+    let who = match count {
+        0 => "this cloud model".to_string(),
+        1 => names[0].clone(),
+        _ => {
+            let last = names.pop().unwrap_or_default();
+            format!("{} and {last}", names.join(", "))
+        }
+    };
+    let it = if count > 1 { "them" } else { "it" };
+    format!(
+        "I won't send your personal context to {who} \u{2014} you haven't agreed to share with {it}. To keep personal things on this computer, set up a private lane; or allow sharing with {who} in Settings \u{2192} AI & Intelligence \u{2192} AI accounts."
+    )
 }
 
 /// E.OBS1: the process-wide lane observer — installed once by the conversation engine, fired
@@ -261,6 +362,71 @@ pub async fn with_call_cap<F: std::future::Future>(cap: std::time::Duration, f: 
 /// opportunity: task-locals do not reach `spawn_blocking`.
 pub fn current_call_cap() -> Option<std::time::Duration> {
     CALL_CAP.try_with(|c| *c).ok()
+}
+
+tokio::task_local! {
+    /// E.VOICE2: set when the work every model call inside this task serves is over (a person
+    /// talked over a spoken answer). Carried onto the blocking thread by hand, like the cap.
+    static CANCEL: std::sync::Arc<std::sync::atomic::AtomicBool>;
+}
+/// Run `f` with every model call inside it watching `flag`: no attempt starts once it is set, and
+/// a streamed request stops reading between lines (yantrik-ml `call_cancel`).
+/// (A plain function returning the task-local future, not an `async fn`: wrapped around a whole
+/// turn, an `async fn` layer trips rustc's higher-ranked `Send` check where the turn is spawned.)
+pub fn with_cancel<F: std::future::Future>(
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    f: F,
+) -> tokio::task::futures::TaskLocalFuture<std::sync::Arc<std::sync::atomic::AtomicBool>, F> {
+    CANCEL.scope(flag, f)
+}
+fn current_cancel() -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    CANCEL.try_with(|c| c.clone()).ok()
+}
+
+tokio::task_local! {
+    /// E.OPT2: how hard the person asked the model to think this turn (yantrik-os #673), empty for
+    /// no choice. Given to a call only when its route is the OS's gateway, which maps it per provider.
+    static EFFORT: String;
+}
+/// Run `f` with this turn's effort (`easy`, `medium`, `high`, `xhigh`, or empty).
+pub fn with_effort<F: std::future::Future>(effort: String, f: F) -> tokio::task::futures::TaskLocalFuture<String, F> {
+    EFFORT.scope(effort, f)
+}
+/// The effort for a call whose route is `route`: only toward the gateway; any other provider may
+/// refuse a field it does not know.
+fn effort_for(route: &str) -> Option<String> {
+    if !route.starts_with(GATEWAY_PROVIDER) {
+        return None;
+    }
+    let set = |e: &String| Some(e.trim().to_string()).filter(|e| !e.is_empty());
+    // E.PACE1b: the person's pick wins; the step's own default is used only when they made none.
+    EFFORT.try_with(set).ok().flatten().or_else(|| STEP_EFFORT.try_with(set).ok().flatten())
+}
+
+tokio::task_local! {
+    /// E.PACE1b: the effort a step of the Mind's own asks for when the person picked none -- its
+    /// tool-choosing steps go at "easy", which on a self-hosted Qwen turns thinking off.
+    static STEP_EFFORT: String;
+}
+/// Run `f` with this step's own effort (`easy`, …). The person's (`with_effort`) still wins.
+pub fn with_step_effort<F: std::future::Future>(effort: String, f: F) -> tokio::task::futures::TaskLocalFuture<String, F> {
+    STEP_EFFORT.scope(effort, f)
+}
+
+tokio::task_local! {
+    /// E.VOICE2: where a tool-capable call inside this task sends its words as the model writes them.
+    static STEP_TOKENS: tokio::sync::mpsc::UnboundedSender<String>;
+}
+/// Run `f` with its tool-capable model calls STREAMED: the same request, tools and accounting, read
+/// as a stream so its words reach `tx` while it is written, and a cancel can stop it mid-call.
+pub fn with_step_tokens<F: std::future::Future>(
+    tx: tokio::sync::mpsc::UnboundedSender<String>,
+    f: F,
+) -> tokio::task::futures::TaskLocalFuture<tokio::sync::mpsc::UnboundedSender<String>, F> {
+    STEP_TOKENS.scope(tx, f)
+}
+fn current_step_tokens() -> Option<tokio::sync::mpsc::UnboundedSender<String>> {
+    STEP_TOKENS.try_with(|t| t.clone()).ok()
 }
 
 /// How one logical request ended.
@@ -561,6 +727,16 @@ impl InferencePool {
         &self.provider
     }
 
+    /// E.PACE1a: does the route a private-grounded step goes to have a link to fall back to? That
+    /// route is the dedicated private lane when there is one, else this pool's provider.
+    pub fn grounded_has_fallback(&self) -> bool {
+        let label = match &self.private {
+            Some((_, lane)) => lane.as_ref(),
+            None => self.provider.as_ref(),
+        };
+        route_links(label).len() > 1
+    }
+
     /// Unscoped chat = HOUSEHOLD lane (today's behavior, now explicit, audited, and revocable via
     /// YM_HOUSEHOLD_PROVIDERS). New code should call `chat_scoped` and say what it's carrying.
     pub async fn chat(
@@ -627,6 +803,21 @@ impl InferencePool {
         tools: Vec<serde_json::Value>,
         callsite: &'static str,
     ) -> anyhow::Result<LLMResponse> {
+        // E.WIRE1: names a provider accepts on the way out, the Mind's own names on the way back.
+        let (tools, wired) = wire_tools(tools);
+        let mut r = Box::pin(self.chat_scoped_tools_wired(messages, config, scope, tools, callsite)).await?;
+        unwire_calls(&mut r, &wired);
+        Ok(r)
+    }
+
+    async fn chat_scoped_tools_wired(
+        &self,
+        messages: Vec<ChatMessage>,
+        config: GenerationConfig,
+        scope: PrivacyScope,
+        tools: Vec<serde_json::Value>,
+        callsite: &'static str,
+    ) -> anyhow::Result<LLMResponse> {
         // ONE SYSTEM MESSAGE. Every caller here builds its prompt as several system blocks —
         // persona, then agent instructions, with pack rules and a format note INSERTED at index 1 —
         // and some chat templates refuse that outright. Diagnosed 2026-08-15 through a logging
@@ -670,16 +861,23 @@ impl InferencePool {
             .expect("semaphore never closed");
         let scope_for_lane = scope;
         let provider_for_lane = selected_label;
+        // E.OPT2: the ask bar's effort, toward the gateway only.
+        let mut config = config;
+        config.effort = effort_for(&provider_for_lane);
         // L4-0: the attempt counter outlives the blocking thread — a panic there still yields
         // a Failed row with the attempts made.
         let attempts = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let attempts_in = attempts.clone();
         let call_cap = current_call_cap();
+        let cancel = current_cancel();
+        let step_tokens = current_step_tokens();
+        let streaming = step_tokens.is_some();
         let joined = tokio::task::spawn_blocking(move || {
             let _permit = permit; // released when the blocking work finishes
             // Installed for this job only; `None` also clears whatever an earlier job on this
             // pooled thread left behind.
             let _cap = yantrik_ml::call_timeout::install_call_cap(call_cap);
+            let _cancel = yantrik_ml::call_cancel::install_cancel(cancel);
             // E.OBS1c: clear any stale note left on this pooled blocking thread, so the label we
             // read afterwards can only have been written by THIS call's chain traversal.
             let _ = take_serving_link();
@@ -704,10 +902,18 @@ impl InferencePool {
             loop {
                 // L4-0: a leaf backend's invocation IS the attempt, counted before the call so
                 // a panic inside it is still one attempt; a chain counts its links itself.
+                // E.VOICE2: the work is over; no attempt starts.
+                yantrik_ml::call_cancel::check()?;
                 if leaf {
                     note_attempt();
                 }
-                match backend.chat(&messages, &config, tools_ref) {
+                let reply = match &step_tokens {
+                    Some(tx) => backend.chat_streaming(&messages, &config, tools_ref, &mut |t| {
+                        let _ = tx.send(t.to_string());
+                    }),
+                    None => backend.chat(&messages, &config, tools_ref),
+                };
+                match reply {
                     Ok(r) => return Ok(r),
                     Err(e) => {
                         let detail = format!("{e:#}");
@@ -742,7 +948,7 @@ impl InferencePool {
                     outcome: CallOutcome::Failed,
                     attempts,
                     latency_ms,
-                    streaming: false,
+                    streaming,
                     opportunity,
                     tokens: None,
                 });
@@ -764,7 +970,7 @@ impl InferencePool {
                     outcome: CallOutcome::Served,
                     attempts,
                     latency_ms,
-                    streaming: false,
+                    streaming,
                     opportunity,
                     tokens: None,
                 });
@@ -785,11 +991,11 @@ impl InferencePool {
                     outcome: CallOutcome::Failed,
                     attempts,
                     latency_ms,
-                    streaming: false,
+                    streaming,
                     opportunity,
                     tokens: None,
                 });
-                return Err(e);
+                return Err(provider_said(&provider_for_lane, e));
             }
         };
         // E.OBS1c: "served by" is a POST-SUCCESS fact. A chain notes the link that answered; a
@@ -843,7 +1049,8 @@ impl InferencePool {
             (PrivacyScope::Private, Some((be, lbl))) => (be.clone(), lbl.clone(), true),
             _ => (self.backend.clone(), self.provider.clone(), false),
         };
-        if !sanctioned && !scope_allows(scope, &label, &household, &private) {
+        let in_process_private = matches!(scope, PrivacyScope::Private) && in_process(&label);
+        if !sanctioned && !in_process_private && !scope_allows(scope, &label, &household, &private) {
             PRIVACY_REFUSED[scope_idx(scope)].fetch_add(1, Ordering::Relaxed);
             eprintln!(
                 "[privacy] REFUSED {} -> provider '{}' not in the {} allowlist",
@@ -851,11 +1058,17 @@ impl InferencePool {
                 label,
                 scope.as_str()
             );
-            anyhow::bail!(
+            let refused = anyhow::anyhow!(
                 "privacy: {}-scope request refused — provider '{}' is not allowlisted for this lane; use deterministic rendering (scaffold/fill) instead",
                 scope.as_str(),
                 label
             );
+            // E.PRIV1: the person is told why, in the terms of their own consent.
+            return Err(if matches!(scope, PrivacyScope::Private) {
+                refused.context(Said(no_consent_sentence(&label)))
+            } else {
+                refused
+            });
         }
         // Household is the ambiguous lane: Private is expected and Public is an explicit
         // declaration, but a Household count alone cannot distinguish an allowlisted public-facts
@@ -923,12 +1136,17 @@ impl InferencePool {
             .expect("semaphore never closed");
         let scope_for_lane = scope;
         let provider_for_lane = selected_label;
+        // E.OPT2: the ask bar's effort, toward the gateway only.
+        let mut config = config;
+        config.effort = effort_for(&provider_for_lane);
         let attempts = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let attempts_in = attempts.clone();
         let call_cap = current_call_cap();
+        let cancel = current_cancel();
         let joined = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _cap = yantrik_ml::call_timeout::install_call_cap(call_cap);
+            let _cancel = yantrik_ml::call_cancel::install_cancel(cancel);
             let _ = take_serving_link();
             install_attempts(attempts_in);
             if !is_chain_backend(backend.as_ref()) {
@@ -998,7 +1216,7 @@ impl InferencePool {
                     opportunity,
                     tokens: None,
                 });
-                return Err(e);
+                return Err(provider_said(&provider_for_lane, e));
             }
         };
         // Same post-success rule as the plain path (E.OBS1c): a route is not a server.
@@ -1055,6 +1273,13 @@ impl InferencePool {
                 if self.private.is_some() {
                     PRIVACY_REFUSED[scope_idx(PrivacyScope::Private)]
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    // E.PRIV1/E.QUOTA1: a failure that already carries the person's sentence (a
+                    // spent allowance, the gateway's contract) keeps it -- the error built below
+                    // from its text would drop the typed sentence.
+                    if person_sentence(&e).is_some() {
+                        eprintln!("[privacy] private lane FAILED — failing CLOSED: {e:#}");
+                        return Err(e);
+                    }
                     // `{e:#}`, not `{e}`: this is an anyhow chain, and the OUTERMOST link is the
                     // generic context string ("Ollama API request failed") while the CAUSE — the
                     // transport error, the HTTP status, the TLS complaint — sits underneath it.
@@ -1077,33 +1302,17 @@ impl InferencePool {
                         failure_line(&why, &detail)
                     ));
                 }
-                // No local private lane configured (the documented interim gap): escalate to the
-                // household lane so the turn still works, but COUNT + log it — the gap is visible and
-                // auto-closes the moment YM_LOCAL_OLLAMA_URL / YM_PRIVATE_PROVIDERS names a local lane.
-                PRIVACY_ESCALATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // E.PRIV1 (Pranab, 11 Oct): NO ESCALATION. Private context goes to a cloud only after
+                // the person agreed to share with it; without a private lane, the private call's
+                // answer is the answer -- a refusal carries the sentence that says why, and a
+                // cleared provider's failure is its own (the same provider; no second lane to try).
+                let _ = (messages, config, tools);
                 eprintln!(
-                    // Say which condition actually failed. This line used to name YM_LOCAL_OLLAMA_URL
-                    // unconditionally — including when that variable WAS set and the real gap was an
-                    // empty YM_PRIVATE_PROVIDERS, or a role pool that never inherited a lane. A
-                    // colleague spent hours on it and wrote the refusal up as a policy decision;
-                    // a component that misreports why it failed sends everyone downstream to the
-                    // wrong place.
-                    "[privacy] private-grounded turn ESCALATED to household lane (provider '{}') — this pool has NO private lane. Local URL set: {}. Allowlist (YM_PRIVATE_PROVIDERS): {}. If both look right, this is a ROLE pool (YM_ROLE_*) that did not inherit the default's lane.",
+                    "[privacy] private-grounded request NOT sent elsewhere (provider '{}', no private lane): {}",
                     self.provider,
-                    if std::env::var("YM_LOCAL_OLLAMA_URL").map(|v| !v.trim().is_empty()).unwrap_or(false) { "yes" } else { "NO" },
-                    match std::env::var("YM_PRIVATE_PROVIDERS") {
-                        Ok(v) if !v.trim().is_empty() => v,
-                        _ => "EMPTY".to_string(),
-                    }
+                    person_sentence(&e).unwrap_or_else(|| format!("{e:#}"))
                 );
-                self.chat_scoped_tools_attributed(
-                    messages,
-                    config,
-                    PrivacyScope::Household,
-                    tools,
-                    "private-grounded escalation",
-                )
-                .await
+                Err(e)
             }
         }
     }
@@ -1617,7 +1826,7 @@ pub fn link_is_gone(detail: &str) -> bool {
 /// E.CFG2's rule without the environment: a dedicated private lane, or the provider cleared for the
 /// private scope by the owner's allowlist.
 fn lane_cleared(dedicated: bool, provider: &str, household: &str, private: &str) -> bool {
-    dedicated || scope_allows(PrivacyScope::Private, provider, household, private)
+    dedicated || in_process(provider) || scope_allows(PrivacyScope::Private, provider, household, private)
 }
 
 impl ChainBackend {
@@ -2248,8 +2457,166 @@ impl LLMBackend for StrictOpenAiBackend {
     }
 }
 
+/// E.PROV2: the OS's local model gateway (yantrik-os #675), named in a spec as
+/// `yantrik-gateway[:model]`. Its address and the Mind's token come from the person's
+/// "Use Yantrik models" (`YM_GATEWAY_URL`, `YM_GATEWAY_KEY`, written by `POST /provider`).
+pub const GATEWAY_PROVIDER: &str = "yantrik-gateway";
+
+/// E.PROV2: plain http to a loopback IP (127.0.0.0/8 or ::1) -- the only address the Mind takes the
+/// gateway at. A hostname (even `localhost`), https, or credentials in the address are refused.
+pub fn is_loopback_http(url: &str) -> bool {
+    let Some(rest) = url.trim().strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => match v6.split_once(']') {
+            Some((h, tail)) if tail.is_empty() || tail.starts_with(':') => h,
+            _ => return false,
+        },
+        None => authority.rsplit_once(':').map_or(authority, |(h, _)| h),
+    };
+    host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// E.PROV2: the gateway as a backend, from `get` (the process env in use). OpenAI-shaped, the
+/// Mind's token as the bearer; `model` defaults to `picked` (whatever the person picks in the ask
+/// bar, resolved by the gateway per request). The address is checked again here: a settings file
+/// edited by hand cannot point the "gateway" anywhere but this machine.
+pub fn gateway_backend_from(model: &str, get: &dyn Fn(&str) -> Option<String>) -> Result<Arc<dyn LLMBackend>, String> {
+    let url = get("YM_GATEWAY_URL").map(|u| u.trim().trim_end_matches('/').to_string()).unwrap_or_default();
+    if !is_loopback_http(&url) {
+        return Err("the Yantrik models gateway must be at a loopback address (http://127.0.0.1:...); not using it".into());
+    }
+    let key = get("YM_GATEWAY_KEY").map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
+    let Some(key) = key else {
+        return Err("the Yantrik models gateway has no token for this Mind; not using it".into());
+    };
+    let model = if model.trim().is_empty() { "picked" } else { model.trim() };
+    Ok(Arc::new(yantrik_ml::GenericOpenAIBackend::for_provider("openai", url, Some(key), model)) as Arc<dyn LLMBackend>)
+}
+
+/// E.PROV2: a failed call to the gateway, said in the gateway's own contract (yantrik-os #675)
+/// rather than as a bare status. yantrik-ml turns an error status into an error without its body,
+/// so the gateway's own sentence never arrives; these are written here, from that contract.
+pub fn gateway_sentence(detail: &str) -> Option<&'static str> {
+    if detail.contains("status: 401") {
+        Some("Yantrik models access for this Mind was withdrawn -- choose Use Yantrik models again in Settings \u{2192} Harnesses")
+    } else if detail.contains("status: 403") {
+        Some("the account behind the picked model does not take private context -- set up a private lane, or allow sharing with it in Settings \u{2192} AI & Intelligence \u{2192} AI accounts")
+    } else if detail.contains("status: 404") {
+        Some("no model is picked for this mind yet -- pick one in the ask bar")
+    } else if detail.contains("status: 423") {
+        // E.PROV2b (yantrik-os #1015/#1017): the gateway's saved-account key is in the credential vault,
+        // and 423 is its one answer for "could not read it" -- the vault locked, the read failed.
+        Some("the key for the picked model's account could not be read from the credential vault -- if the vault is locked, unlock the desktop; otherwise enter the key again in Settings \u{2192} AI & Intelligence \u{2192} AI accounts")
+    } else {
+        None
+    }
+}
+
+/// A failed call said to the person in words this code wrote (E.PROV2, E.QUOTA1). Typed, so the
+/// places that tell the person a call failed can show it alone -- never the provider's own text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Said(pub String);
+
+impl std::fmt::Display for Said {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The sentence for the person, when a failed call has one.
+pub fn person_sentence(e: &anyhow::Error) -> Option<String> {
+    e.downcast_ref::<Said>().map(|s| s.0.clone())
+}
+
+/// E.QUOTA1: a 429 that says an ALLOWANCE is spent -- the week's, the month's, a quota, the
+/// credits -- rather than "slow down". Ollama Cloud, 2026-10-11: "You reached your Pro weekly
+/// limit." Waiting a minute on that, call after call, is what the person watched as "thinking..."
+/// with no end. A rate limit ("Rate limit reached ... requests per min") is not this.
+pub fn used_up(detail: &str) -> bool {
+    const SPENT: [&str; 10] = [
+        "weekly limit", "monthly limit", "daily limit", "usage limit", "quota", "billing", "credits",
+        "credit balance", "spending limit", "plan limit",
+    ];
+    let d = detail.to_lowercase();
+    d.contains("http status: 429") && SPENT.iter().any(|w| d.contains(w))
+}
+
+/// E.QUOTA1: who the failed request went to, named the way a person knows it -- read off the address
+/// in the error, which every client puts there (`... request to https://ollama.com/v1/... failed`).
+fn provider_named(detail: &str) -> &'static str {
+    const BY_HOST: [(&str, &str); 7] = [
+        ("ollama.com", "Ollama Cloud"),
+        ("nano-gpt.com", "NanoGPT"),
+        ("minimax.io", "MiniMax"),
+        ("nvidia.com", "NVIDIA NIM"),
+        ("groq.com", "Groq"),
+        ("openrouter.ai", "OpenRouter"),
+        ("anthropic.com", "Anthropic"),
+    ];
+    BY_HOST.iter().find(|(host, _)| detail.contains(host)).map_or("The model provider", |(_, name)| name)
+}
+
+/// E.QUOTA1: the sentence for a spent allowance. Written here: the provider's own words are read for
+/// the period only, never shown (they carry prices, links and a reference id).
+pub fn limit_sentence(detail: &str) -> Option<String> {
+    if !used_up(detail) {
+        return None;
+    }
+    let d = detail.to_lowercase();
+    let which = if d.contains("weekly") {
+        "this week's limit"
+    } else if d.contains("monthly") {
+        "this month's limit"
+    } else if d.contains("daily") {
+        "today's limit"
+    } else {
+        "its usage limit"
+    };
+    let when = detail
+        .split("(retry after ")
+        .nth(1)
+        .and_then(|r| r.split(')').next())
+        .map(|r| r.trim())
+        .filter(|r| !r.is_empty() && r.len() <= 40)
+        .map(|r| match r.parse::<u64>() {
+            Ok(secs) if secs >= 3600 => format!("It says to try again in about {} hours.", (secs + 1800) / 3600),
+            Ok(secs) if secs >= 60 => format!("It says to try again in about {} minutes.", (secs + 30) / 60),
+            Ok(_) => "It says to try again in a minute.".to_string(),
+            Err(_) => format!("It says to try again after {r}."),
+        })
+        .unwrap_or_else(|| "It didn't say when it comes back.".to_string());
+    Some(format!("{} has reached {which} for this account. {when}", provider_named(detail)))
+}
+
+/// `e` with the person's sentence in front when there is one: the gateway's contract (E.PROV2,
+/// only when `route` is the gateway), or a spent allowance (E.QUOTA1, any provider).
+fn provider_said(route: &str, e: anyhow::Error) -> anyhow::Error {
+    let detail = format!("{e:#}");
+    let said = if route.starts_with(GATEWAY_PROVIDER) { gateway_sentence(&detail).map(str::to_string) } else { None }
+        .or_else(|| limit_sentence(&detail));
+    match said {
+        Some(s) => e.context(Said(s)),
+        None => e,
+    }
+}
+
 pub fn backend_from_spec(spec: &str) -> Option<Arc<dyn LLMBackend>> {
     let (provider, model) = split_spec(spec);
+    if provider == GATEWAY_PROVIDER {
+        return match gateway_backend_from(model, &|name| std::env::var(name).ok()) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!("[brain] {e}");
+                None
+            }
+        };
+    }
     let (base, key_env, default_model) = provider_catalog(provider)?;
     let key = configured_api_key(key_env)?;
     // Containment hook (E.CB2-N): `YM_PROVIDER_BASE_URL_<PROVIDER>` re-points one provider at a
@@ -2662,6 +3029,17 @@ fn same_model(a: &str, b: &str) -> bool {
 /// behavior (cloud primary, local emergency). `None` if neither a local endpoint nor a cloud key is
 /// set. Models via `YM_LOCAL_OLLAMA_MODEL` / `YM_MODEL` / `YM_OLLAMA_MODEL` / `YM_MINIMAX_MODEL`.
 pub fn default_chain_from_env() -> Option<(Arc<dyn LLMBackend>, String)> {
+    // E.PROV2: the person chose Yantrik models -- the gateway is the brain ALONE. The private gate
+    // clears a chain when ANY link's name is cleared (`scope_allows` matches the whole label), so
+    // a cloud link behind a cleared gateway would carry private context the person never cleared
+    // to that provider. The gateway routes between accounts itself, under their consent. A local
+    // lane, if any, is still the dedicated private lane (`main`).
+    if let Some(spec) = primary_brain_spec(|name| std::env::var(name).ok()).filter(|s| split_spec(s).0 == GATEWAY_PROVIDER) {
+        match backend_from_spec(&spec) {
+            Some(be) => return Some((be, spec)),
+            None => eprintln!("[brain] {spec} could not be built; using the rest of this Mind's settings"),
+        }
+    }
     let local = local_backend_from_env();
     let local_primary = local.is_some()
         && std::env::var("YM_LOCAL_ROLE")
@@ -2854,6 +3232,10 @@ pub fn brain_pool_from_env() -> Option<(Arc<dyn LLMBackend>, String)> {
 /// waits with growing gaps for up to a minute in total — the time a slot actually takes to free.
 pub(crate) fn retry_wait(detail: &str, attempt: u32, waited_ms: u64) -> Option<u64> {
     const BUSY_PATIENCE_MS: u64 = 60_000;
+    // E.QUOTA1: a spent allowance is not a full server; no wait frees it.
+    if used_up(detail) {
+        return None;
+    }
     if detail.contains("429") {
         if waited_ms >= BUSY_PATIENCE_MS {
             return None;
@@ -2880,7 +3262,8 @@ pub fn local_backend_from_env() -> Option<(Arc<dyn LLMBackend>, String)> {
     if let Some(pool) = brain_pool_from_env() {
         return Some(pool);
     }
-    local_backend_from(&|k| std::env::var(k).ok())
+    // E.EGRESS5d: YM_LOCAL_OLLAMA_URL is the person's to set (mind_net::PERSON_ONLY_KEYS).
+    local_backend_from(&|k| mind_net::person_var(k).ok())
 }
 
 /// The single-endpoint local lane from its settings (`YM_LOCAL_OLLAMA_*`), read through `get` so a
@@ -3000,6 +3383,152 @@ impl Router {
         let mut v: Vec<String> = self.roles.keys().cloned().collect();
         v.sort();
         v
+    }
+}
+
+/// E.WIRE1 (VM 542, 15 Oct: Claude refused `mcp.yantrik-os.os_act`): a tool's name as a provider
+/// accepts it. Anthropic allows `[a-zA-Z0-9_-]` up to 128 characters and OpenAI the same up to 64;
+/// a name already within that is unchanged. Otherwise `.` becomes `__` (Hermes's convention for MCP
+/// tools) and anything else `_`, and a name still over 64 is cut and given a hash of the whole name,
+/// so two long names that differ only at the end stay two names.
+pub fn wire_tool_name(name: &str) -> String {
+    let ok = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    if !name.is_empty() && name.len() <= WIRE_MAX && name.chars().all(ok) {
+        return name.to_string();
+    }
+    let mut out = String::new();
+    for c in name.chars() {
+        match c {
+            '.' => out.push_str("__"),
+            c if ok(c) => out.push(c),
+            _ => out.push('_'),
+        }
+    }
+    if out.is_empty() {
+        out.push('_');
+    }
+    if out.len() > WIRE_MAX { hashed_wire(&out, name) } else { out }
+}
+
+const WIRE_MAX: usize = 64;
+
+fn hashed_wire(wire: &str, name: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in name.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{}_{:08x}", &wire[..wire.len().min(55)], h as u32)
+}
+
+/// The schemas with their wire names, and wire -> the Mind's name for every name that changed.
+fn wire_tools(mut tools: Vec<serde_json::Value>) -> (Vec<serde_json::Value>, HashMap<String, String>) {
+    let mut wired: HashMap<String, String> = HashMap::new();
+    let originals: std::collections::HashSet<String> = tools
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str().map(String::from))
+        .collect();
+    for t in tools.iter_mut() {
+        let Some(name) = t["function"]["name"].as_str().map(String::from) else { continue };
+        let mut wire = wire_tool_name(&name);
+        if wire == name {
+            continue;
+        }
+        if wired.contains_key(&wire) || originals.contains(&wire) {
+            wire = hashed_wire(&wire, &name);
+        }
+        t["function"]["name"] = serde_json::Value::String(wire.clone());
+        wired.insert(wire, name);
+    }
+    (tools, wired)
+}
+
+/// The model's tool calls under the Mind's own names.
+fn unwire_calls(r: &mut LLMResponse, wired: &HashMap<String, String>) {
+    for tc in r.tool_calls.iter_mut() {
+        if let Some(name) = wired.get(&tc.name) {
+            tc.name = name.clone();
+        }
+    }
+    for tc in r.api_tool_calls.iter_mut() {
+        if let Some(name) = wired.get(&tc.function.name) {
+            tc.function.name = name.clone();
+        }
+    }
+}
+
+#[cfg(test)]
+mod wire1_tests {
+    use super::*;
+
+    fn valid(n: &str) -> bool {
+        !n.is_empty() && n.len() <= 64 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    }
+
+    #[test]
+    fn names_are_made_acceptable_and_stay_distinct() {
+        assert_eq!(wire_tool_name("remember"), "remember");
+        assert_eq!(wire_tool_name("web_fetch"), "web_fetch");
+        assert_eq!(wire_tool_name("mcp.yantrik-os.os_act"), "mcp__yantrik-os__os_act");
+        let long_a = format!("mcp.{}.tool_a", "x".repeat(90));
+        let long_b = format!("mcp.{}.tool_b", "x".repeat(90));
+        let (a, b) = (wire_tool_name(&long_a), wire_tool_name(&long_b));
+        assert!(valid(&a) && valid(&b), "{a} / {b}");
+        assert_ne!(a, b);
+    }
+
+    struct Wants {
+        seen: std::sync::Mutex<Vec<String>>,
+    }
+    impl LLMBackend for Wants {
+        fn chat(&self, _m: &[ChatMessage], _c: &GenerationConfig, t: Option<&[serde_json::Value]>) -> anyhow::Result<LLMResponse> {
+            let names: Vec<String> = t.unwrap_or_default().iter().filter_map(|s| s["function"]["name"].as_str().map(String::from)).collect();
+            self.seen.lock().unwrap().extend(names);
+            let api = |n: &str| yantrik_ml::ApiToolCall {
+                id: "c1".into(),
+                call_type: "function".into(),
+                function: yantrik_ml::ApiToolCallFunction { name: n.into(), arguments: "{}".into() },
+            };
+            Ok(LLMResponse {
+                text: String::new(),
+                thinking: String::new(),
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                tool_calls: vec![
+                    ToolCall { name: "mcp__yantrik-os__os_act".into(), arguments: serde_json::json!({}) },
+                    ToolCall { name: "remember".into(), arguments: serde_json::json!({}) },
+                ],
+                api_tool_calls: vec![api("mcp__yantrik-os__os_act"), api("remember")],
+                stop_reason: "tool_calls".into(),
+            })
+        }
+        fn chat_streaming(&self, m: &[ChatMessage], c: &GenerationConfig, t: Option<&[serde_json::Value]>, _: &mut dyn FnMut(&str)) -> anyhow::Result<LLMResponse> {
+            self.chat(m, c, t)
+        }
+        fn count_tokens(&self, t: &str) -> anyhow::Result<usize> {
+            Ok(t.len() / 4)
+        }
+        fn backend_name(&self) -> &str {
+            "wants"
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_backend_gets_wire_names_and_the_loop_gets_its_own() {
+        let backend = Arc::new(Wants { seen: std::sync::Mutex::new(Vec::new()) });
+        let model: Arc<dyn LLMBackend> = backend.clone();
+        let pool = InferencePool::new(Arc::clone(&model), 1).with_provider("script").with_private_backend(model, "script");
+        let schema = |n: &str| serde_json::json!({"type": "function", "function": {"name": n, "parameters": {"type": "object"}}});
+        let r = pool
+            .chat_grounded_tools(vec![ChatMessage::user("hi")], GenerationConfig::default(), vec![schema("mcp.yantrik-os.os_act"), schema("remember")])
+            .await
+            .unwrap();
+        let seen = backend.seen.lock().unwrap().clone();
+        assert!(!seen.is_empty() && seen.iter().all(|n| valid(n)), "{seen:?}");
+        let names: Vec<&str> = r.tool_calls.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["mcp.yantrik-os.os_act", "remember"]);
+        let api: Vec<&str> = r.api_tool_calls.iter().map(|t| t.function.name.as_str()).collect();
+        assert_eq!(api, ["mcp.yantrik-os.os_act", "remember"]);
     }
 }
 
@@ -3458,8 +3987,9 @@ mod privacy_tests {
         // built by local_backend_from_env with the "ollama" preset and must never come through
         // backend_from_spec, or the fix would silently undo the 10s → 0.9s measurement.
         // include_str! resolves next to this file, so the guard works from any working directory.
-        const SRC: &str = include_str!("lib.rs");
-        let local = SRC
+        // A Windows checkout (core.autocrlf) has CRLF line ends; the cut below looks for "\n}\n".
+        let src = include_str!("lib.rs").replace("\r\n", "\n");
+        let local = src
             .split("fn local_backend_from(")
             .nth(1)
             .expect("local_backend_from exists");
@@ -3900,29 +4430,60 @@ mod privacy_tests {
         ));
     }
 
+    /// E.PRIV1 (Pranab, 11 Oct): a private-grounded request on a pool with no private lane and no
+    /// cleared provider is NOT sent anywhere -- not to its cloud, not to the household lane. The
+    /// person is told why. (This test asserted the opposite before: the audited escalation.)
     #[tokio::test]
-    async fn chat_grounded_prefers_private_and_audits_escalation() {
-        // a cloud-only pool with NO private provider configured → private-grounded turn escalates,
-        // still returns a reply (never breaks the turn), and the escalation is counted honestly.
-        let pool = InferencePool::new(
-            std::sync::Arc::new(ScriptedLLM::new("answer")) as std::sync::Arc<dyn LLMBackend>,
-            1,
-        )
-        .with_provider("minimax");
-        let before = PRIVACY_ESCALATED.load(std::sync::atomic::Ordering::Relaxed);
-        let out = pool
-            .chat_grounded(
-                vec![ChatMessage::user("private family context")],
-                GenerationConfig::default(),
-            )
-            .await;
-        assert!(out.is_ok(), "chat_grounded must never break the turn");
-        let after = PRIVACY_ESCALATED.load(std::sync::atomic::Ordering::Relaxed);
+    async fn chat_grounded_never_escalates_and_says_why() {
+        struct Never(Arc<std::sync::atomic::AtomicUsize>);
+        impl LLMBackend for Never {
+            fn chat(&self, _: &[ChatMessage], _: &GenerationConfig, _: Option<&[serde_json::Value]>) -> anyhow::Result<LLMResponse> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ScriptedLLM::new("leaked").chat(&[], &GenerationConfig::default(), None)
+            }
+            fn chat_streaming(&self, m: &[ChatMessage], c: &GenerationConfig, t: Option<&[serde_json::Value]>, _: &mut dyn FnMut(&str)) -> anyhow::Result<LLMResponse> {
+                self.chat(m, c, t)
+            }
+            fn count_tokens(&self, t: &str) -> anyhow::Result<usize> {
+                Ok(t.len() / 4)
+            }
+            fn backend_name(&self) -> &str {
+                "never"
+            }
+        }
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pool = InferencePool::new(Arc::new(Never(calls.clone())) as Arc<dyn LLMBackend>, 1).with_provider("minimax");
+        let escalated = PRIVACY_ESCALATED.load(std::sync::atomic::Ordering::Relaxed);
+        let refused = privacy_private_refused_count();
+        let e = pool
+            .chat_grounded(vec![ChatMessage::user("private family context")], GenerationConfig::default())
+            .await
+            .unwrap_err();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "private context reached the backend");
+        assert_eq!(PRIVACY_ESCALATED.load(std::sync::atomic::Ordering::Relaxed), escalated, "escalated");
+        assert!(privacy_private_refused_count() > refused, "the refusal was not counted");
         assert_eq!(
-            after,
-            before + 1,
-            "the cloud escalation of a private-grounded turn must be counted"
+            person_sentence(&e).as_deref(),
+            Some("I won't send your personal context to MiniMax \u{2014} you haven't agreed to share with it. To keep personal things on this computer, set up a private lane; or allow sharing with MiniMax in Settings \u{2192} AI & Intelligence \u{2192} AI accounts.")
         );
+    }
+
+    #[test]
+    fn the_sentence_names_every_provider_of_a_chain_once() {
+        let s = no_consent_sentence("chain[nanogpt:deepseek -> ollama-cloud:x -> nanogpt:y]");
+        assert!(s.starts_with("I won't send your personal context to NanoGPT and Ollama Cloud \u{2014} you haven't agreed to share with them."), "{s}");
+        assert!(no_consent_sentence("ollama-cloud:deepseek-v4.1-flash -> minimax").contains("Ollama Cloud and MiniMax"));
+    }
+
+    /// A cleared provider and an in-process backend are served as before.
+    #[tokio::test]
+    async fn a_cleared_or_in_process_pool_is_served() {
+        let scripted = InferencePool::new(Arc::new(ScriptedLLM::new("fine")) as Arc<dyn LLMBackend>, 1);
+        let r = scripted.chat_grounded(vec![ChatMessage::user("private")], GenerationConfig::default()).await;
+        assert_eq!(r.expect("an in-process pool needs no consent").text, "fine");
+        assert!(scripted.private_lane_configured(), "in-process counts as cleared");
+        assert!(lane_cleared(false, "nanogpt:x", DEFAULT_HOUSEHOLD, "nanogpt"));
+        assert!(!lane_cleared(false, "nanogpt:x", DEFAULT_HOUSEHOLD, ""));
     }
 
     #[tokio::test]
@@ -5481,5 +6042,431 @@ mod private_lane_configured_tests {
         let pool = InferencePool::new(Arc::new(Idle) as Arc<dyn LLMBackend>, 1)
             .with_provider("zz-uncleared-cloud:model");
         assert!(!pool.private_lane_configured());
+    }
+}
+
+/// E.VOICE2: the step-token and cancel task-locals reach the blocking thread and the backend.
+#[cfg(test)]
+mod voice2_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    /// Records how it was called, and whether the cancel flag was visible on its own thread.
+    #[derive(Default)]
+    struct Probe {
+        plain: AtomicUsize,
+        streamed: AtomicUsize,
+        tools_seen: Mutex<Option<usize>>,
+        saw_flag: AtomicBool,
+    }
+
+    struct ProbeLLM(Arc<Probe>);
+
+    impl LLMBackend for ProbeLLM {
+        fn chat(&self, _: &[ChatMessage], _: &GenerationConfig, t: Option<&[serde_json::Value]>) -> anyhow::Result<LLMResponse> {
+            self.0.plain.fetch_add(1, Ordering::SeqCst);
+            *self.0.tools_seen.lock().unwrap() = t.map(|t| t.len());
+            Ok(ScriptedLLM::new("whole").chat(&[], &GenerationConfig::default(), None)?)
+        }
+        fn chat_streaming(&self, _: &[ChatMessage], _: &GenerationConfig, t: Option<&[serde_json::Value]>, on: &mut dyn FnMut(&str)) -> anyhow::Result<LLMResponse> {
+            self.0.streamed.fetch_add(1, Ordering::SeqCst);
+            *self.0.tools_seen.lock().unwrap() = t.map(|t| t.len());
+            self.0.saw_flag.store(yantrik_ml::call_cancel::cancelled(), Ordering::SeqCst);
+            on("Pasta ");
+            on("tonight.");
+            Ok(ScriptedLLM::new("Pasta tonight.").chat(&[], &GenerationConfig::default(), None)?)
+        }
+        fn count_tokens(&self, text: &str) -> anyhow::Result<usize> {
+            Ok(text.len() / 4)
+        }
+        fn backend_name(&self) -> &str {
+            "probe"
+        }
+    }
+
+    fn pool(p: &Arc<Probe>) -> InferencePool {
+        InferencePool::new(Arc::new(ProbeLLM(p.clone())) as Arc<dyn LLMBackend>, 1)
+    }
+
+    fn tools() -> Vec<serde_json::Value> {
+        vec![serde_json::json!({ "type": "function", "function": { "name": "recall" } })]
+    }
+
+    #[tokio::test]
+    async fn with_step_tokens_a_tool_call_streams_with_its_tools_and_its_words_arrive() {
+        let p = Arc::new(Probe::default());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let r = with_step_tokens(tx, pool(&p).chat_scoped_tools(vec![ChatMessage::user("hi")], GenerationConfig::default(), PrivacyScope::Household, tools()))
+            .await
+            .unwrap();
+        assert_eq!((p.streamed.load(Ordering::SeqCst), p.plain.load(Ordering::SeqCst)), (1, 0));
+        assert_eq!(*p.tools_seen.lock().unwrap(), Some(1), "the tools went with the streamed call");
+        assert_eq!(r.text, "Pasta tonight.");
+        let mut got = String::new();
+        while let Ok(t) = rx.try_recv() {
+            got.push_str(&t);
+        }
+        assert_eq!(got, "Pasta tonight.");
+        // Without the task-local: today's plain call.
+        let q = Arc::new(Probe::default());
+        pool(&q).chat_scoped_tools(vec![ChatMessage::user("hi")], GenerationConfig::default(), PrivacyScope::Household, tools()).await.unwrap();
+        assert_eq!((q.streamed.load(Ordering::SeqCst), q.plain.load(Ordering::SeqCst)), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn the_cancel_flag_reaches_the_blocking_thread_and_a_set_flag_starts_nothing() {
+        let p = Arc::new(Probe::default());
+        let flag = Arc::new(AtomicBool::new(false));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        // Visible on the backend's thread: set it from inside, before the backend reads it.
+        let seen = flag.clone();
+        let r = with_cancel(flag.clone(), with_step_tokens(tx, async {
+            seen.store(true, Ordering::SeqCst);
+            pool(&p).chat_scoped_tools(vec![ChatMessage::user("hi")], GenerationConfig::default(), PrivacyScope::Household, tools()).await
+        }))
+        .await;
+        assert!(r.is_err(), "a set flag ends the call");
+        assert_eq!(p.streamed.load(Ordering::SeqCst) + p.plain.load(Ordering::SeqCst), 0, "no attempt started");
+        // Unset: the call runs and the backend sees the flag installed (and clear).
+        let q = Arc::new(Probe::default());
+        let flag = Arc::new(AtomicBool::new(false));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        with_cancel(flag.clone(), with_step_tokens(tx, pool(&q).chat_scoped_tools(vec![ChatMessage::user("hi")], GenerationConfig::default(), PrivacyScope::Household, tools())))
+            .await
+            .unwrap();
+        assert!(!q.saw_flag.load(Ordering::SeqCst));
+    }
+}
+
+/// E.PROV2: the OS gateway as this Mind's brain -- loopback only, alone, and said in its own terms.
+#[cfg(test)]
+mod gateway_tests {
+    use super::*;
+
+    #[test]
+    fn only_plain_http_to_a_loopback_ip_is_the_gateway() {
+        for ok in ["http://127.0.0.1:7460/v1", "http://127.0.0.1:7460", "http://127.8.9.10/v1", "http://[::1]:7460/v1", "  http://127.0.0.1:7460/v1/  "] {
+            assert!(is_loopback_http(ok), "{ok}");
+        }
+        for no in [
+            "https://127.0.0.1:7460/v1",
+            "http://localhost:7460/v1",
+            "http://192.168.4.35:7460/v1",
+            "http://127.0.0.1.evil.example/v1",
+            "http://user@127.0.0.1:7460/v1",
+            "http://evil.example@127.0.0.1/v1",
+            "http://[::1]evil/v1",
+            "127.0.0.1:7460",
+            "",
+        ] {
+            assert!(!is_loopback_http(no), "{no}");
+        }
+    }
+
+    fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+    }
+
+    #[test]
+    fn the_gateway_is_built_only_at_a_loopback_address_and_with_a_token() {
+        let good = env(&[("YM_GATEWAY_URL", "http://127.0.0.1:7460/v1"), ("YM_GATEWAY_KEY", "ygw-0123456789")]);
+        let b = gateway_backend_from("", &good).expect("built");
+        assert_eq!(b.model_id(), "picked", "the ask bar's pick by default");
+        assert_eq!(gateway_backend_from("acct/model-x", &good).unwrap().model_id(), "acct/model-x");
+        let far = env(&[("YM_GATEWAY_URL", "http://203.0.113.9:7460/v1"), ("YM_GATEWAY_KEY", "ygw-0123456789")]);
+        assert!(gateway_backend_from("", &far).is_err(), "a hand-edited address off this machine");
+        let keyless = env(&[("YM_GATEWAY_URL", "http://127.0.0.1:7460/v1"), ("YM_GATEWAY_KEY", "  ")]);
+        assert!(gateway_backend_from("", &keyless).is_err());
+    }
+
+    #[test]
+    fn a_gateway_failure_is_said_in_its_own_terms_and_nothing_else_is_touched() {
+        assert!(gateway_sentence("request failed: http status: 401").unwrap().contains("withdrawn"));
+        assert!(gateway_sentence("http status: 403").unwrap().contains("AI accounts"));
+        assert!(gateway_sentence("http status: 404").unwrap().contains("ask bar"));
+        assert_eq!(gateway_sentence("http status: 500"), None);
+        // E.PROV2b: a locked key vault (yantrik-os #1017's 423) -- the gateway's only, as the others.
+        assert!(gateway_sentence("http status: 423").unwrap().contains("credential vault"));
+        let locked = format!("{:#}", provider_said("yantrik-gateway:picked", anyhow::anyhow!("http status: 423")));
+        assert!(locked.starts_with("the key for the picked model's account") && locked.contains("423"), "{locked}");
+        let elsewhere = format!("{:#}", provider_said("nanogpt:deepseek", anyhow::anyhow!("http status: 423")));
+        assert_eq!(elsewhere, "http status: 423", "another provider's 423 is not the gateway's");
+        let said = format!("{:#}", provider_said("yantrik-gateway:picked", anyhow::anyhow!("http status: 403")));
+        assert!(said.starts_with("the account behind the picked model") && said.contains("403"), "{said}");
+        let other = format!("{:#}", provider_said("nanogpt:deepseek", anyhow::anyhow!("http status: 403")));
+        assert_eq!(other, "http status: 403", "another provider's 403 is not the gateway's");
+    }
+
+    #[test]
+    fn the_cleared_gateway_serves_private_context_and_an_uncleared_one_does_not() {
+        assert!(scope_allows(PrivacyScope::Private, "yantrik-gateway:picked", "", "yantrik-gateway"));
+        assert!(!scope_allows(PrivacyScope::Private, "yantrik-gateway:picked", "", "nanogpt"));
+    }
+
+    /// The gateway primary is the brain ALONE, even with a cloud key in the environment. Env names
+    /// no other test sets; restored after.
+    #[test]
+    fn with_the_gateway_primary_no_cloud_link_runs_behind_it() {
+        let names = ["YM_PRIMARY_BRAIN", "YM_GATEWAY_URL", "YM_GATEWAY_KEY", "MINIMAX_API_KEY"];
+        let saved: Vec<_> = names.iter().map(|n| (n, std::env::var_os(n))).collect();
+        std::env::set_var("MINIMAX_API_KEY", "mm-test-key-123456");
+        std::env::set_var("YM_GATEWAY_URL", "http://127.0.0.1:7460/v1");
+        std::env::set_var("YM_GATEWAY_KEY", "ygw-0123456789");
+        // The control: without the gateway, the cloud key IS a link of the brain.
+        std::env::remove_var("YM_PRIMARY_BRAIN");
+        let (_, control) = default_chain_from_env().expect("a brain");
+        std::env::set_var("YM_PRIMARY_BRAIN", "yantrik-gateway:picked");
+        let (_, label) = default_chain_from_env().expect("a brain");
+        for (n, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(n, v),
+                None => std::env::remove_var(n),
+            }
+        }
+        assert!(control.contains("minimax"), "the control did not see the cloud key: {control}");
+        assert_eq!(label, "yantrik-gateway:picked", "a cloud link runs behind the gateway");
+    }
+}
+
+/// E.QUOTA1: a spent allowance is said at once, in words written here, and never waited on.
+#[cfg(test)]
+mod quota_tests {
+    use super::*;
+
+    /// The error text yantrik-ml makes of Ollama Cloud's answer on 2026-10-11 (E.QUOTA1's body).
+    const OLLAMA_WEEKLY: &str = "OpenAI-compatible API request to https://ollama.com/v1/chat/completions failed: http status: 429: You reached your Pro weekly limit. Max is $100/month for $300 of usage, with no 5-hour or weekly caps: https://ollama.com/settings/billing (ref: 144bb863-fdc4-4827-83f0-b72167486392)";
+
+    #[test]
+    fn a_spent_allowance_is_told_from_a_rate_limit() {
+        assert!(used_up(OLLAMA_WEEKLY));
+        assert!(used_up("request to https://api.openai.com/v1 failed: http status: 429: You exceeded your current quota, please check your plan and billing details."));
+        assert!(!used_up("http status: 429: Rate limit reached for gpt-4 in organization org-x on requests per min (RPM): Limit 500"), "a rate limit");
+        assert!(!used_up("Ollama API request failed: http status: 429"), "a bare 429: the busy gateway");
+        assert!(!used_up("http status: 403: your quota page is at ..."), "not a 429");
+    }
+
+    #[test]
+    fn a_spent_allowance_is_not_waited_on_and_a_busy_server_still_is() {
+        assert_eq!(retry_wait(OLLAMA_WEEKLY, 0, 0), None);
+        assert!(retry_wait("Ollama API request failed: http status: 429", 0, 0).is_some(), "the busy local gateway keeps its minute");
+    }
+
+    #[test]
+    fn the_sentence_names_the_provider_and_the_period_and_quotes_nothing() {
+        let s = limit_sentence(OLLAMA_WEEKLY).unwrap();
+        assert_eq!(s, "Ollama Cloud has reached this week's limit for this account. It didn't say when it comes back.");
+        assert!(!s.contains('$') && !s.contains("ref:") && !s.contains("billing"));
+        let later = limit_sentence("request to https://nano-gpt.com/api/v1 failed: http status: 429 (retry after 7200): monthly limit reached").unwrap();
+        assert_eq!(later, "NanoGPT has reached this month's limit for this account. It says to try again in about 2 hours.");
+        assert_eq!(limit_sentence("Ollama API request failed: http status: 429"), None);
+    }
+
+    #[test]
+    fn the_sentence_rides_as_a_typed_said_and_only_on_what_it_describes() {
+        let e = provider_said("ollama-cloud:deepseek-v4.1-flash", anyhow::anyhow!(OLLAMA_WEEKLY));
+        assert_eq!(person_sentence(&e).as_deref(), Some("Ollama Cloud has reached this week's limit for this account. It didn't say when it comes back."));
+        assert_eq!(person_sentence(&provider_said("ollama-cloud:x", anyhow::anyhow!("http status: 500"))), None);
+        let gw = provider_said("yantrik-gateway:picked", anyhow::anyhow!("http status: 404"));
+        assert!(person_sentence(&gw).unwrap().contains("ask bar"), "the gateway's sentences are Said too");
+    }
+
+    /// Through the pool, against a server answering the recorded 429: the call gives up at once.
+    #[tokio::test]
+    async fn a_pool_call_to_a_spent_allowance_returns_at_once_with_the_sentence() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut sink = vec![0u8; len];
+                let _ = reader.read_exact(&mut sink);
+                let body = r#"{"error":{"message":"You reached your Pro weekly limit. Max is $100/month (ref: abc)","type":"api_error"}}"#;
+                let _ = write!(stream, "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        // Named for the provider so the sentence can say who: the address carries ollama.com in
+        // the real thing; here the pool's route label stands in, and the detail names the host.
+        let be = yantrik_ml::GenericOpenAIBackend::for_provider("openai", format!("http://127.0.0.1:{port}/v1"), Some("k".into()), "m");
+        let pool = InferencePool::new(Arc::new(be) as Arc<dyn LLMBackend>, 1).with_provider("ollama-cloud:deepseek-v4.1-flash");
+        let t0 = std::time::Instant::now();
+        let e = pool
+            .chat_scoped_tools(vec![ChatMessage::user("hi")], GenerationConfig::default(), PrivacyScope::Public, Vec::new())
+            .await
+            .unwrap_err();
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2), "waited {:?} on a spent allowance", t0.elapsed());
+        let said = person_sentence(&e).expect("a sentence for the person");
+        assert!(said.ends_with("has reached this week's limit for this account. It didn't say when it comes back."), "{said}");
+        assert!(!said.contains('$') && !said.contains("ref"), "{said}");
+    }
+
+    /// K3 by hand, while an account's allowance is spent: the real provider through the real pool.
+    /// `YM_QUOTA_LIVE_SPEC=ollama-cloud:deepseek-v4.1-flash cargo test -p mind-inference --lib -- --ignored live_spent`
+    #[tokio::test]
+    #[ignore]
+    async fn live_spent_allowance_is_said_at_once() {
+        let spec = std::env::var("YM_QUOTA_LIVE_SPEC").expect("YM_QUOTA_LIVE_SPEC");
+        let be = backend_from_spec(&spec).expect("the provider's key is set");
+        let pool = InferencePool::new(be, 1).with_provider(&spec);
+        let t0 = std::time::Instant::now();
+        let e = pool
+            .chat_scoped_tools(vec![ChatMessage::user("hi")], GenerationConfig::default(), PrivacyScope::Public, Vec::new())
+            .await
+            .unwrap_err();
+        let said = person_sentence(&e);
+        eprintln!("[live] {:?} after {:?}; sentence: {said:?}", format!("{e:#}").chars().take(160).collect::<String>(), t0.elapsed());
+        assert!(t0.elapsed() < std::time::Duration::from_secs(10), "waited {:?}", t0.elapsed());
+        assert!(said.is_some_and(|s| s.contains("has reached")), "no sentence for the person");
+    }
+}
+
+/// E.PRIV2: private context is cleared provider by provider, every link of a route, never by
+/// substring.
+#[cfg(test)]
+mod private_gate_tests {
+    use super::*;
+
+    fn private(label: &str, list: &str) -> bool {
+        scope_allows(PrivacyScope::Private, label, DEFAULT_HOUSEHOLD, list)
+    }
+
+    #[test]
+    fn every_link_of_a_chain_must_be_cleared() {
+        for chain in ["chain[ollama-cloud:x -> nanogpt:y]", "ollama-cloud:x -> nanogpt:y"] {
+            assert!(!private(chain, "ollama-cloud"), "{chain}: one link cleared");
+            assert!(private(chain, "ollama-cloud,nanogpt"), "{chain}: both cleared");
+        }
+    }
+
+    #[test]
+    fn a_name_inside_another_name_clears_nothing() {
+        assert!(!private("minimax:MiniMax-M2.7", "nim"), "nim is inside minimax");
+        assert!(private("minimax:MiniMax-M2.7", "minimax"));
+        assert!(!private("ollama-cloud:qwen3.8-flash", "qwen"), "a model name is not a provider");
+        assert!(private("nim:deepseek-ai/deepseek-v4-flash", "nim"));
+    }
+
+    #[test]
+    fn an_entry_with_a_model_clears_only_that_model() {
+        assert!(private("ollama-cloud:deepseek-v4.1-flash", "ollama-cloud:deepseek-v4.1-flash"));
+        assert!(!private("ollama-cloud:other-model", "ollama-cloud:deepseek-v4.1-flash"));
+    }
+
+    #[test]
+    fn the_local_lane_the_ollama_alias_and_the_gateway() {
+        assert!(private("ollama-local:qwen3.8:27b", "ollama-local"));
+        assert!(private("ollama-cloud:x", "ollama"), "the catalogue's other name for Ollama Cloud");
+        assert!(!private("ollama-local:x", "ollama"), "never the local lane");
+        assert!(private("yantrik-gateway:picked", "yantrik-gateway"));
+        assert!(!private("yantrik-gateway:picked", ""));
+    }
+
+    #[test]
+    fn the_household_lane_is_unchanged() {
+        assert!(scope_allows(PrivacyScope::Household, "chain[a -> b]", DEFAULT_HOUSEHOLD, ""));
+        assert!(scope_allows(PrivacyScope::Household, "minimax:MiniMax-M2.7", DEFAULT_HOUSEHOLD, ""));
+    }
+
+    /// E.HH1, VM 541: a Mind wired to the gateway could send it private context but not a web search's
+    /// household-scope planner. What is cleared for private is cleared for household; never the reverse.
+    #[test]
+    fn what_is_cleared_for_private_is_cleared_for_household() {
+        let wired = "ollama-cloud:deepseek-v4.1-flash,yantrik-gateway";
+        assert!(scope_allows(PrivacyScope::Household, "yantrik-gateway:picked", DEFAULT_HOUSEHOLD, wired));
+        assert!(!scope_allows(PrivacyScope::Household, "yantrik-gateway:picked", DEFAULT_HOUSEHOLD, ""), "a gateway nobody cleared stays refused");
+        assert!(!scope_allows(PrivacyScope::Private, "minimax:MiniMax-M2.7", DEFAULT_HOUSEHOLD, wired), "private never falls back to the household list");
+        assert!(!scope_allows(PrivacyScope::Household, "random-cloud:x", DEFAULT_HOUSEHOLD, wired));
+    }
+}
+
+/// E.OPT2: the ask bar's effort reaches a call only when its route is the gateway.
+#[cfg(test)]
+mod effort_tests {
+    use super::*;
+
+    struct SeesEffort(Arc<std::sync::Mutex<Vec<Option<String>>>>);
+    impl LLMBackend for SeesEffort {
+        fn chat(&self, _: &[ChatMessage], c: &GenerationConfig, _: Option<&[serde_json::Value]>) -> anyhow::Result<LLMResponse> {
+            self.0.lock().unwrap().push(c.effort.clone());
+            ScriptedLLM::new("ok").chat(&[], &GenerationConfig::default(), None)
+        }
+        fn chat_streaming(&self, m: &[ChatMessage], c: &GenerationConfig, t: Option<&[serde_json::Value]>, _: &mut dyn FnMut(&str)) -> anyhow::Result<LLMResponse> {
+            self.chat(m, c, t)
+        }
+        fn count_tokens(&self, t: &str) -> anyhow::Result<usize> {
+            Ok(t.len() / 4)
+        }
+        fn backend_name(&self) -> &str {
+            "sees-effort"
+        }
+    }
+
+    #[tokio::test]
+    async fn effort_goes_to_the_gateway_only() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let call = |label: &'static str| {
+            let pool = InferencePool::new(Arc::new(SeesEffort(seen.clone())) as Arc<dyn LLMBackend>, 1).with_provider(label);
+            async move { pool.chat_scoped_tools(vec![ChatMessage::user("hi")], GenerationConfig::default(), PrivacyScope::Public, Vec::new()).await.unwrap() }
+        };
+        with_effort("high".into(), call("yantrik-gateway:picked")).await;
+        with_effort("high".into(), call("nanogpt:deepseek")).await;
+        call("yantrik-gateway:picked").await;
+        assert_eq!(*seen.lock().unwrap(), vec![Some("high".to_string()), None, None]);
+    }
+
+    /// E.PACE1b: a step's own effort is used only when the person picked none, and only toward the
+    /// gateway. The harness scopes an empty effort when the person picked none.
+    #[tokio::test]
+    async fn the_persons_effort_wins_and_the_steps_reaches_only_the_gateway() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let call = |label: &'static str| {
+            let pool = InferencePool::new(Arc::new(SeesEffort(seen.clone())) as Arc<dyn LLMBackend>, 1).with_provider(label);
+            async move { pool.chat_scoped_tools(vec![ChatMessage::user("hi")], GenerationConfig::default(), PrivacyScope::Public, Vec::new()).await.unwrap() }
+        };
+        let gw = "yantrik-gateway:picked";
+        with_step_effort("easy".into(), call(gw)).await;
+        with_effort("high".into(), with_step_effort("easy".into(), call(gw))).await;
+        with_effort(String::new(), with_step_effort("easy".into(), call(gw))).await;
+        with_step_effort("easy".into(), call("nanogpt:x")).await;
+        let want = |e: Option<&str>| e.map(str::to_string);
+        assert_eq!(*seen.lock().unwrap(), vec![want(Some("easy")), want(Some("high")), want(Some("easy")), None]);
+    }
+}
+
+/// E.PACE1a: the step cap's question -- can a private-grounded step's route fall back?
+#[cfg(test)]
+mod pace_tests {
+    use super::*;
+
+    fn pool(label: &str) -> InferencePool {
+        InferencePool::new(Arc::new(ScriptedLLM::new("ok")) as Arc<dyn LLMBackend>, 1).with_provider(label)
+    }
+
+    #[test]
+    fn a_single_route_has_no_fallback_and_a_chain_does() {
+        assert!(!pool("yantrik-gateway:picked").grounded_has_fallback());
+        assert!(pool("chain[nanogpt -> minimax]").grounded_has_fallback());
+        assert!(pool("brain-pool/x[a,b]").grounded_has_fallback());
+    }
+
+    #[test]
+    fn the_private_lane_is_the_grounded_route_when_there_is_one() {
+        let p = pool("chain[nanogpt -> minimax]").with_private_backend(Arc::new(ScriptedLLM::new("ok")), "ollama-local:qwen");
+        assert!(!p.grounded_has_fallback(), "the chain is not where a grounded step goes");
     }
 }

@@ -127,6 +127,12 @@ impl Outcome {
         if trimmed.is_empty() {
             return Outcome::Empty;
         }
+        // E.CMD1: a command's answer (yantrik-os #566) -- the bridge's line, then the program's own
+        // output fenced. A short one used to be read for words like "failed" ("14 passed, 0 failed");
+        // its exit code is the command's own answer, and F47 reports a non-zero one.
+        if crate::desktop::shaped_command(trimmed).is_some() {
+            return Outcome::Ok;
+        }
         // CONTENT, not a status line: the words below are only meaningful when the observation is
         // reporting on itself. Past this length a match is almost certainly the subject matter.
         // Parenthetical replies stay status-shaped at any length — that is the mind's own convention
@@ -185,6 +191,9 @@ impl Outcome {
             "can't do that —",
             "safe outbound request",
             "not executed",
+            // E.OUT2 (VM 541): the egress broker's own refusals all begin so ("(refused: the
+            // arguments to … look like they contain a credential"); one was shown to the person as ok.
+            "(refused:",
         ]) {
             return Outcome::Denied;
         }
@@ -459,7 +468,7 @@ mod tests {
         let real = [
             "BLOCKED by harm-gate: outbound email to an unknown recipient",
             "PROPOSED — needs the user's confirmation; NOT executed",
-            "(I couldn't compose a safe outbound request for web_search without pulling in private context)",
+            "(I couldn't compose a safe outbound request for web_search: the model that prepares outbound requests did not answer — nothing was sent. Try again, or give me the exact URL or search terms.)",
         ];
         for s in real {
             assert_eq!(Outcome::classify("send_email", s), Outcome::Denied, "{s}");
@@ -543,6 +552,14 @@ mod tests {
 
     #[test]
     fn priority_order_decides_when_a_message_matches_two_arms() {
+        // E.OUT2: the egress broker's three refusals are refusals.
+        for s in [
+            "(refused: the arguments to `mcp.yantrik-os.os_act` look like they contain a credential/secret \u{2014} I won't send that outward)",
+            "(refused: `x` isn't a registered egress tool \u{2014} it can't send data outward until it's added to the egress registry)",
+            "(refused: egress policy denied `x`: other)",
+        ] {
+            assert_eq!(Outcome::classify("mcp.yantrik-os.os_act", s), Outcome::Denied, "{s}");
+        }
         // "refused" appears in both a gate refusal and a connection error, and the first version of
         // the Denied arm matched the bare word — so "(connection refused)" was classified as the
         // safety gate working rather than as a dead host. This test caught it.

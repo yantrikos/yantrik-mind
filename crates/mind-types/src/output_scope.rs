@@ -755,6 +755,7 @@ mod tests {
             confidence: 0.9,
             certainty: 0.9,
             updated_ms: 0,
+            noted_ms: None,
             evidence_count: 1,
         }
     }

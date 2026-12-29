@@ -2836,6 +2836,22 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
     dot / (na.sqrt() * nb.sqrt())
 }
 
+/// Evidence that nobody gave: the Mind's own upkeep, whose time says nothing about when a fact was said. A pass that merges copies, the
+/// nightly choice between two beliefs in conflict, a list built again from the same trips.
+const UPKEEP: &[&str] = &["retro-dedup", "dmn_reconcile", "trip-ledger"];
+/// As [`UPKEEP`], where the name goes on.
+const UPKEEP_BEGINS: &str = "consolidated-from:";
+
+/// The time of the newest evidence for a belief that somebody gave: not what speaks against it, and not upkeep.
+fn noted_ms(n: &CognitiveNode) -> Option<mind_types::UnixMillis> {
+    let NodePayload::Belief(b) = &n.payload else { return None };
+    b.evidence_trail
+        .iter()
+        .filter(|e| e.weight > 0.0 && !UPKEEP.contains(&e.source.as_str()) && !e.source.starts_with(UPKEEP_BEGINS))
+        .map(|e| (e.timestamp * 1000.0) as mind_types::UnixMillis)
+        .max()
+}
+
 fn belief_item(n: &CognitiveNode) -> MemoryItem {
     let prop = node_prop(n).unwrap_or("").to_string();
     MemoryItem {
@@ -2845,6 +2861,7 @@ fn belief_item(n: &CognitiveNode) -> MemoryItem {
         confidence: n.attrs.confidence,
         certainty: n.attrs.confidence,
         updated_ms: n.attrs.last_updated_ms,
+        noted_ms: noted_ms(n),
         evidence_count: evidence_count(n),
     }
 }
@@ -4047,6 +4064,7 @@ fn list_goal_prefs(db: &YantrikDB, kind: &str) -> std::result::Result<Vec<Memory
             confidence: 1.0,
             certainty: 1.0,
             updated_ms: 0,
+            noted_ms: None,
             evidence_count: 0,
         })
         .collect())
@@ -4103,13 +4121,15 @@ fn retro_dedup_beliefs(db: &YantrikDB) -> usize {
             if let NodePayload::Belief(b) = &node.payload {
                 // E.MEM3: a repeated hypothesis is not corroboration -- its weight is not added.
                 if b.log_odds != 0.0 && !is_hypothesis(prop) {
+                    // The copy goes, the time it was noted stays with the one that is kept.
+                    let noted = noted_ms(node).map(|ms| ms as f64 / 1000.0);
                     let ev = YEvidence {
                         target_belief: survivor_id,
                         weight: b.log_odds,
-                        source: "retro-dedup".to_string(),
+                        source: if noted.is_some() { "merged-copy" } else { "retro-dedup" }.to_string(),
                         provenance: prov("system"),
                         propagate: false,
-                        timestamp: now_secs(),
+                        timestamp: noted.unwrap_or_else(now_secs),
                     };
                     let _ = db.assert_belief_evidence(&ev, &BeliefRevisionConfig::default());
                 }
@@ -6573,6 +6593,7 @@ impl MemoryFacade for MemoryHandle {
                     confidence: 1.0,
                     certainty: 1.0,
                     updated_ms: t.due_ms.unwrap_or(0),
+                    noted_ms: None,
                     evidence_count: 0,
                 });
             }
@@ -9688,6 +9709,24 @@ MIIEvg==" });
             (0, 0),
             "second retro-dedup pass on clean store is a no-op"
         );
+    }
+
+    /// Two copies of one belief, said on two days: whichever is kept, the fact was last noted on the later one.
+    #[test]
+    fn a_merged_copy_hands_on_when_it_was_noted() {
+        let db = YantrikDB::new(":memory:", 8).unwrap();
+        let mut alloc = NodeIdAllocator::new();
+        for (text, said) in [("The bike is in the garage", 1_000.0), ("the bike is in the garage.", 9_000.0), ("The hose is in the shed", 9_000.0), ("the hose is in the shed.", 1_000.0)] {
+            let trail = vec![yantrikdb_core::state::EvidenceEntry { source: "told".into(), weight: 1.0, timestamp: said }];
+            let payload = BeliefPayload { proposition: text.into(), log_odds: 1.0, domain: "general".into(), evidence_trail: trail, user_confirmed: false };
+            db.persist_cognitive_node(&CognitiveNode::new(alloc.alloc(NodeKind::Belief), text.into(), NodePayload::Belief(payload))).unwrap();
+        }
+        assert_eq!(retro_dedup_beliefs(&db), 2);
+        let kept = all_beliefs(&db);
+        assert_eq!(kept.len(), 2);
+        for node in &kept {
+            assert_eq!(noted_ms(node), Some(9_000_000), "{:?}", node_prop(node));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -23043,6 +23043,7 @@ fn a_memorys_date_comes_before_its_text() {
             confidence: 0.9,
             certainty: 0.9,
             updated_ms: ms,
+            noted_ms: None,
             evidence_count: 1,
         }],
         ..Default::default()

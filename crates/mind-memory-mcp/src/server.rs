@@ -602,10 +602,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_fact_that_was_corrected_is_older_than_the_one_that_corrects_it() {
         let mem = MemoryHandle::spawn(":memory:", 64).unwrap();
-        let tell = |said: &str, polarity: f64| BeliefAssertion { statement: said.into(), polarity, weight: 1.0, source_event: None, provenance: "told".into() };
+        let tell = |said: &str, polarity: f64, by: &str| BeliefAssertion { statement: said.into(), polarity, weight: 1.0, source_event: (!by.is_empty()).then(|| by.to_string()), provenance: "told".into() };
         let (old, new) = ("The dentist is on Thursday", "The dentist is on Friday");
-        for (said, polarity) in [(old, 1.0), (new, 1.0), (old, -1.0)] {
-            mem.remember_as_belief(tell(said, polarity)).await.unwrap();
+        // Said, corrected, the old one weakened; and at night the Mind's own upkeep speaks for the old one once more.
+        for (said, polarity, by) in [(old, 1.0, ""), (new, 1.0, ""), (old, -1.0, "resolve"), (old, 1.0, "dmn_reconcile"), (old, 1.0, "trip-ledger")] {
+            mem.remember_as_belief(tell(said, polarity, by)).await.unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(60)).await;
         }
         let s = MemoryServer::new(mem.clone());
